@@ -1,6 +1,6 @@
 # AIPORG 공통 작업 인계
 
-최종 정리: 2026-10-23. 작업 시작 시 실제 파일과 `git status`를 확인하고 사용자의 최신 요청을 우선한다. 이 문서는 현재 상태 요약이며, 과거 5~23차 상세 기록은 [구현 계획의 이관 기록](docs/superpowers/plans/2026-09-08-aiporg2-implementation.md#2026-10-19-인계-문서에서-이관한-상세-작업-기록)에 있다.
+최종 정리: 2026-11-29(구현 명세서 기준 변경 추가). 작업 시작 시 실제 파일과 `git status`를 확인하고 사용자의 최신 요청을 우선한다. 이 문서는 현재 상태 요약이며, 과거 5~23차 상세 기록은 [구현 계획의 이관 기록](docs/superpowers/plans/2026-09-08-aiporg2-implementation.md#2026-10-19-인계-문서에서-이관한-상세-작업-기록)에 있다.
 
 ## 현재 목표와 구현 방향
 
@@ -9,6 +9,19 @@
 제품 목표는 사용자가 대상·기간·핵심 이슈를 지정하고, 시스템이 이슈별 조사·근거 검증·공개 반응 분석·월간 종합을 수행하는 범용 Issue Research & Analysis Engine이다. 자동 이슈 발굴과 전수 여론 주장은 MVP 범위에서 제외한다.
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
+
+## 기준 변경: 구현 명세서 v1.0 (2026-11-29, 사용자 결정)
+
+구현 기준은 [AIPORG 개발 에이전트 구현 명세서](docs/superpowers/specs/2026-11-29-aiporg-implementation-spec.md)다. 명세서와 충돌하는 이전 결정은 아래와 같이 명세서 기준으로 대체한다. 명세서 §19에 따라 사용자 데이터 삭제·전면 재작성은 하지 않고 기존 기능은 adapter로 연결한다.
+
+- 스키마: 명세서 §12의 논리 스키마(runs, tasks, task_dependencies, search_pages, document_versions, discoveries, llm_results, reviews, events, assets 등)를 승인된 설계로 본다(AGENTS.md 1번의 '설계 승인' 충족). 마이그레이션과 제약조건은 구현 시 작성한다. 기존 2.0 테이블·Pydantic 모델 이름은 변경하지 않는다.
+- 반복 탐색: 명세서 §8의 제한된 반복 루프(초기 max_rounds=3)를 V1에 포함한다. V1 구현 계획서(2026-11-17) 결정 6번 '반복 조사 루프 V1 제외'를 대체한다. 기존 `collect_corpus_adaptive`는 adapter로 재사용 검토.
+- 채널: X(사용자 인증 세션)·인스타그램(사용자 캡처)·Chrome 확장 결과를 명세서 §6 import 계약(JSONL/JSON batch, 캡처 SHA256)으로 범위에 포함한다. README의 'X·인스타그램 범위 밖'을 대체한다. 실제 인증 연동은 mock·import 계약 완성 후 사용자 승인 시 진행.
+- 실행 구조: 2.0의 단방향 WorkflowStateMachine과 '프로젝트당 수집 1회' 규칙은 건드리지 않고, 명세서 §13의 task/lease 기반 실행 계층을 조사 엔진(`app/research`) 쪽에 새로 둔다. 기존 `run_issue` 단계는 그 위의 task로 이전한다.
+- 주별 추이: 명세서 §10 구간(KST 1~7/8~14/15~21/22~28/29~말일)을 따른다(`app/search/quant.py`의 월요일 시작 주 단위와 다름, 이전 대상).
+- 현재 공백(점검 결과): 작업 큐·lease·재개 없음(`run_issue`는 전 단계 성공 시에만 파일 저장), 캐시 없음, 조사 결과가 DB가 아닌 `output/research/*.json`, import 계약 없음, API는 3개뿐, 10월 수집 스크립트(`scripts/adhoc/*_oct_*.py`)는 미커밋·파이프라인 밖.
+- P0-A 완료(2026-12-01): `app/orchestration/`(cache.py: canonical JSON SHA-256 키 / models.py: 별도 metadata의 `research_runs`·`research_tasks`·`research_task_dependencies`·`research_events`·`research_llm_results`, 시간은 epoch ms / repository.py: 유일한 writer, SQLite `BEGIN IMMEDIATE`·WAL·busy_timeout, claim(준비 조건: PENDING·재시도 시각 지난 FAILED_RETRYABLE·lease 만료 RUNNING, 의존 작업 완료, run 일시정지 아님, 시도 소진 시 FAILED_FINAL), lease_token fencing, complete에 같은 트랜잭션 `writes` 콜백, fail/wait_user/requeue/pause/resume, LLM 결과 캐시 / worker.py: heartbeat 스레드, RetryableError·Retry-After·지수 backoff+jitter, WaitForUser) + 마이그레이션 `20261201_000004`. 2.0 `Base`에 등록하지 않아 기존 baseline 테스트는 영향 없음. 테스트: `tests_v2/unit/test_orchestration_cache.py`, `tests_v2/unit/test_orchestration_worker.py`(T01·T02·T03·T05, 의존·재시도·일시정지·사용자 대기·쓰기 롤백·캐시), `tests_v2/integration/test_orchestration_migration.py`. 검증(2026-12-01, 사용자 맥): 전체 `tests_v2 tests` **561 passed**(기존 Starlette httpx deprecation 경고 1건).
+- 다음 행동: 위 테스트 통과 확인 → 기존 `run_issue` 단계를 task로 옮기는 설계 → P0-B(뉴스·기존 검색 adapter, 페이지별 원본 저장).
 
 ## PRD 검토 및 현재 작업 상태 (2026-10-23)
 
