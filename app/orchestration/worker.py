@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -80,6 +81,9 @@ class Worker:
         task = self._repo.claim(self._worker_id, self._lease_seconds)
         if task is None:
             return False
+        label = f"{task.stage}:{task.scope_key}"
+        logger.info("▶ %s 시작 (시도 %d/%d)", label, task.attempt, task.max_attempts)
+        started = time.monotonic()
         handler = self._handlers.get(task.stage)
         stop = threading.Event()
         beat = threading.Thread(target=self._heartbeat, args=(task, stop), daemon=True)
@@ -91,22 +95,35 @@ class Worker:
             stop.set()
             beat.join()
             self._repo.complete(task.id, task.lease_token, result.output, result.writes)
+            logger.info("✔ %s 완료 (%.1f초) — %s", label, time.monotonic() - started, self._progress(task.run_id))
         except StaleLeaseError:
-            logger.warning("lease lost for task %s; result discarded", task.id)
+            logger.warning("⚠ %s 다른 worker가 이어받아 이 결과는 버림", label)
         except WaitForUser as exc:
             self._finish(stop, beat)
             self._safe(lambda: self._repo.wait_user(task.id, task.lease_token, str(exc)))
+            logger.warning("⏸ %s 사용자 조치 필요: %s", label, exc)
         except RetryableError as exc:
             self._finish(stop, beat)
             delay = backoff_ms(task.attempt, retry_after_s=exc.retry_after_s, rng=self._rng)
-            self._safe(lambda: self._repo.fail(task.id, task.lease_token, str(exc), retry_delay_ms=delay))
+            status = self._safe(lambda: self._repo.fail(task.id, task.lease_token, str(exc), retry_delay_ms=delay))
+            if status is not None and status.value == "FAILED_RETRYABLE":
+                logger.warning("↻ %s 일시 오류, %.0f초 뒤 재시도 (%.1f초 소요): %s",
+                               label, delay / 1000, time.monotonic() - started, exc)
+            else:
+                logger.error("✖ %s 재시도 횟수 소진으로 실패: %s", label, exc)
         except Exception as exc:  # noqa: BLE001 - every other failure is final for this task
             self._finish(stop, beat)
             self._safe(lambda: self._repo.fail(task.id, task.lease_token, f"{type(exc).__name__}: {exc}",
                                                retry_delay_ms=None))
+            logger.error("✖ %s 실패 (%.1f초 소요): %s: %s", label, time.monotonic() - started,
+                         type(exc).__name__, exc)
         finally:
             self._finish(stop, beat)
         return True
+
+    def _progress(self, run_id: str) -> str:
+        status = self._repo.run_status(run_id)
+        return f"전체 {status['completed']}/{status['total']} 완료"
 
     def run_until_idle(self, max_tasks: Optional[int] = None) -> int:
         done = 0
@@ -114,6 +131,7 @@ class Worker:
             if not self.run_once():
                 break
             done += 1
+        logger.info("■ 처리할 작업 없음 (이번 실행 %d건 처리)", done)
         return done
 
     def _heartbeat(self, task: ClaimedTask, stop: threading.Event) -> None:
@@ -128,8 +146,9 @@ class Worker:
             beat.join()
 
     @staticmethod
-    def _safe(action: Callable[[], Any]) -> None:
+    def _safe(action: Callable[[], Any]) -> Any:
         try:
-            action()
+            return action()
         except StaleLeaseError:
-            logger.warning("lease lost before the failure could be recorded")
+            logger.warning("⚠ 다른 worker가 이어받아 실패 기록을 남기지 않음")
+            return None

@@ -160,29 +160,70 @@ class TaskRepository:
     ) -> str:
         """Add a task once; the same (run, stage, scope, input) returns the existing id."""
 
-        input_hash = cache_key(payload=payload)
-        depends = list(depends_on)
-        now = self._clock()
         with self._tx() as conn:
-            existing = conn.execute(select(research_tasks.c.id).where(
-                research_tasks.c.run_id == run_id,
-                research_tasks.c.stage == stage,
-                research_tasks.c.scope_key == scope_key,
-                research_tasks.c.input_hash == input_hash,
-            )).scalar_one_or_none()
-            if existing is not None:
-                return existing
-            task_id = uuid.uuid4().hex
-            conn.execute(research_tasks.insert().values(
-                id=task_id, run_id=run_id, stage=stage, scope_key=scope_key,
-                input_hash=input_hash, payload_json=canonical_json(payload),
-                status=TaskStatus.PENDING.value, attempt=0, max_attempts=max_attempts,
-                created_at_ms=now, updated_at_ms=now,
-            ))
-            for parent in depends:
-                conn.execute(research_task_dependencies.insert().values(task_id=task_id, depends_on_id=parent))
-            self._event(conn, run_id, task_id, "info", "task_enqueued", {"stage": stage, "scope_key": scope_key})
+            return self.enqueue_on(conn, run_id, stage, scope_key, payload,
+                                   depends_on=depends_on, max_attempts=max_attempts)
+
+    def enqueue_on(
+        self,
+        conn: Connection,
+        run_id: str,
+        stage: str,
+        scope_key: str,
+        payload: dict[str, Any],
+        *,
+        depends_on: Iterable[str] = (),
+        max_attempts: int = 3,
+    ) -> str:
+        """``enqueue`` inside a caller's transaction (e.g. a ``complete`` writes callback),
+        so follow-up tasks appear atomically with the result that planned them."""
+
+        input_hash = cache_key(payload=payload)
+        existing = conn.execute(select(research_tasks.c.id).where(
+            research_tasks.c.run_id == run_id,
+            research_tasks.c.stage == stage,
+            research_tasks.c.scope_key == scope_key,
+            research_tasks.c.input_hash == input_hash,
+        )).scalar_one_or_none()
+        if existing is not None:
+            return existing
+        now = self._clock()
+        task_id = uuid.uuid4().hex
+        conn.execute(research_tasks.insert().values(
+            id=task_id, run_id=run_id, stage=stage, scope_key=scope_key,
+            input_hash=input_hash, payload_json=canonical_json(payload),
+            status=TaskStatus.PENDING.value, attempt=0, max_attempts=max_attempts,
+            created_at_ms=now, updated_at_ms=now,
+        ))
+        for parent in depends_on:
+            conn.execute(research_task_dependencies.insert().values(task_id=task_id, depends_on_id=parent))
+        self._event(conn, run_id, task_id, "info", "task_enqueued", {"stage": stage, "scope_key": scope_key})
         return task_id
+
+    def stage_results(self, run_id: str, stage: str) -> dict[str, Any]:
+        """Results of the COMPLETED tasks of one stage, keyed by scope_key."""
+
+        with self._engine.connect() as conn:
+            rows = conn.execute(select(research_tasks.c.scope_key, research_tasks.c.result_json).where(
+                research_tasks.c.run_id == run_id, research_tasks.c.stage == stage,
+                research_tasks.c.status == TaskStatus.COMPLETED.value,
+            )).all()
+        return {scope: json.loads(result) for scope, result in rows if result is not None}
+
+    def run_config(self, run_id: str) -> dict[str, Any]:
+        with self._engine.connect() as conn:
+            raw = conn.execute(select(research_runs.c.config_json).where(research_runs.c.id == run_id)).scalar_one()
+        return json.loads(raw)
+
+    def tasks(self, run_id: str) -> list[dict[str, Any]]:
+        """Task overview for status screens (no payload or result bodies)."""
+
+        cols = [research_tasks.c[name] for name in
+                ("id", "stage", "scope_key", "status", "attempt", "max_attempts", "error", "updated_at_ms")]
+        with self._engine.connect() as conn:
+            rows = conn.execute(select(*cols).where(research_tasks.c.run_id == run_id)
+                                .order_by(research_tasks.c.created_at_ms, research_tasks.c.id)).mappings().all()
+        return [dict(r) for r in rows]
 
     def claim(self, worker_id: str, lease_seconds: int) -> Optional[ClaimedTask]:
         """Atomically lease one ready task, or return None.

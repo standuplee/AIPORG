@@ -5,3 +5,5 @@ output/
 .DS_Store
 .env
 aiporg2.db
+aiporg2.db-wal
+aiporg2.db-shm

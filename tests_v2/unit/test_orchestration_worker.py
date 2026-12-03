@@ -214,3 +214,24 @@ def test_backoff_grows_and_respects_retry_after() -> None:
     assert backoff_ms(3, rng=lambda: 0.0) == 4000
     assert backoff_ms(20, rng=lambda: 1.0) == 300_000
     assert backoff_ms(1, retry_after_s=30, rng=lambda: 0.0) == 30_000
+
+
+def test_worker_logs_start_completion_and_failure(tmp_path: Path, caplog) -> None:
+    import logging
+
+    repo, _ = _setup(tmp_path)
+    run_id = repo.create_run({})
+    repo.enqueue(run_id, "fetch", "ok", {})
+    repo.enqueue(run_id, "boom", "bad", {})
+
+    def boom(task):
+        raise ValueError("깨짐")
+
+    # alembic's fileConfig (run by migration tests earlier in the session) disables existing loggers
+    logging.getLogger("app.orchestration.worker").disabled = False
+    with caplog.at_level(logging.INFO, logger="app.orchestration.worker"):
+        Worker(repo, {"fetch": lambda t: TaskResult({}), "boom": boom}, worker_id="a").run_until_idle()
+    text = caplog.text
+    assert "▶ fetch:ok 시작 (시도 1/3)" in text
+    assert "✔ fetch:ok 완료" in text
+    assert "✖ boom:bad 실패" in text and "ValueError: 깨짐" in text
