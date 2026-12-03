@@ -53,7 +53,9 @@ def _plan() -> QueryExpansionResult:
 @pytest.fixture
 def env(monkeypatch, tmp_path: Path):
     calls: Counter = Counter()
-    post = _hit(99, SearchChannel.BLOG)
+    post = SearchResult(provider=SearchProvider.DAUM, channel=SearchChannel.BLOG, query="반응 질의", sort="accuracy",
+                        title="태안 소나무 재선충 피해 후기", snippet="산에 갈색으로 변한 소나무가 많아졌다",
+                        url="https://blog.example.com/99", published_at=AT, rank=1)
     state = {"synth_fails": 0}
 
     class Qwen:
@@ -66,12 +68,16 @@ def env(monkeypatch, tmp_path: Path):
             self.name, self.channels = name, frozenset(channels)
 
         async def search(self, query, channel, limit=10, sort="accuracy", page=1):
-            calls["provider"] += 1
-            if self.name == "naver" and channel is SearchChannel.NEWS and sort == "accuracy":
-                return [_hit(int(query[1:]))]
-            return []
+            if query.startswith("q"):  # fact queries q1..q11
+                calls["provider_fact"] += 1
+                if self.name == "naver" and channel is SearchChannel.NEWS and sort == "accuracy":
+                    return [_hit(int(query[1:]))]
+                return []
+            calls["provider_opinion"] += 1
+            return [post] if self.name == "daum" and channel is SearchChannel.BLOG else []
 
     class Search:
+        community = None
         providers = {
             "naver": Provider("naver", [SearchChannel.NEWS, SearchChannel.WEB, SearchChannel.BLOG]),
             "daum": Provider("daum", [SearchChannel.WEB, SearchChannel.BLOG, SearchChannel.CAFE]),
@@ -97,10 +103,6 @@ def env(monkeypatch, tmp_path: Path):
                                   timeline=[TimelineItem(date="10월", event="e", source_result_ids=[first])],
                                   uncertainties=[], missing_information=[])
 
-    async def collect_corpus_adaptive(search, issue, queries, terms, *, qwen=None, fact=None):
-        calls["collect"] += 1
-        return [post], {"no_issue_term": 2}, [{"round": 0, "query": "반응 질의", "raw": 3, "kept": 1}]
-
     async def resolve_community_dates(collector, posts, issue):
         calls["community"] += 1
         return posts, {"community": 0, "dated": 0, "out_of_period": 0, "undated": 0}
@@ -118,7 +120,6 @@ def env(monkeypatch, tmp_path: Path):
         "select_for_fetch": lambda analysis: [SimpleNamespace(result=r) for r in analysis.results],
         "fetch_documents": fetch_documents,
         "synthesize_facts": synthesize_facts,
-        "collect_corpus_adaptive": collect_corpus_adaptive,
         "resolve_community_dates": resolve_community_dates,
         "find_reaction_candidates": find_reaction_candidates,
         "build_queries": lambda issue, fact=None: ["반응 질의"],
@@ -137,13 +138,19 @@ def env(monkeypatch, tmp_path: Path):
     return SimpleNamespace(repo=repo, calls=calls, worker=worker, state=state, out=tmp_path / "out", post=post)
 
 
+ONE_ROUND = {"max_rounds": 1}
+
+
 def test_full_run_writes_session_and_corpus(env) -> None:
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, explore=ONE_ROUND)
     env.worker().run_until_idle()
 
     status = env.repo.run_status(run_id)
-    # plan, 10 fact questions (RQ10 is opinion-only) × 1 query × 5 engine pages, 10 question tasks, 5 stages
-    assert status["completed"] == status["total"] == 1 + 50 + 10 + 5
+    # plan, 10 fact questions (RQ10 is opinion-only) × 1 query × 5 engine pages, 10 question tasks, synthesis,
+    # opinion plan, 1 neutral query × 3 opinion engines, 1 assessment, community dates, reactions, save
+    assert status["completed"] == 1 + 50 + 10 + 1 + 1 + 3 + 1 + 3
+    # BLOG (1 valid post) and CAFE (none) stay short of the target: a browser/manual supplement is requested
+    assert status["counts"] == {"COMPLETED": status["completed"], "WAITING_USER": 2}
     session = load_session(env.out / "session_pine.json")
     corpus = load_corpus(env.out / "corpus_pine.json")
     assert session.issue == ISSUE
@@ -157,7 +164,7 @@ def test_full_run_writes_session_and_corpus(env) -> None:
 
 def test_failure_reruns_only_the_unfinished_stages(env) -> None:
     env.state["synth_fails"] = 1
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, explore=ONE_ROUND)
     env.worker().run_until_idle()
 
     failed = [t["stage"] for t in env.repo.tasks(run_id) if t["status"] == TaskStatus.FAILED_FINAL.value]
@@ -165,14 +172,14 @@ def test_failure_reruns_only_the_unfinished_stages(env) -> None:
     assert not (env.out / "session_pine.json").exists()
     analyzed = sum(v for k, v in env.calls.items() if k.startswith("analyze:"))
     assert analyzed == 10
-    searched = env.calls["provider"]
+    searched = env.calls["provider_fact"]
 
     env.repo.requeue(run_id, [TaskStatus.FAILED_FINAL])
     env.worker().run_until_idle()
 
-    assert env.repo.run_status(run_id)["completed"] == 66
+    assert env.repo.run_status(run_id)["completed"] == 70
     assert env.calls["expand"] == 1
-    assert env.calls["provider"] == searched  # stored pages are not fetched again
+    assert env.calls["provider_fact"] == searched  # stored pages are not fetched again
     assert sum(v for k, v in env.calls.items() if k.startswith("analyze:")) == 10  # question work kept
     assert env.calls["synth"] == 2
     assert (env.out / "session_pine.json").exists()
@@ -183,7 +190,7 @@ def test_transient_failure_is_retried_with_backoff(env) -> None:
 
     env.state["synth_fails"] = 1
     env.state["synth_exc"] = requests.ReadTimeout
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, explore=ONE_ROUND)
     env.worker().run_until_idle()
 
     synth = next(t for t in env.repo.tasks(run_id) if t["stage"] == pipeline.FACT_SYNTHESIZE)
@@ -192,7 +199,8 @@ def test_transient_failure_is_retried_with_backoff(env) -> None:
 
 
 def test_max_questions_and_no_community(env) -> None:
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=2, with_community=False)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=2, with_community=False,
+                                      explore=ONE_ROUND)
     env.worker(community=None).run_until_idle()
 
     stages = Counter(t["stage"] for t in env.repo.tasks(run_id))
@@ -203,16 +211,17 @@ def test_max_questions_and_no_community(env) -> None:
 
 
 def test_resume_without_a_community_collector_passes_the_corpus_through(env) -> None:
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, explore=ONE_ROUND)
     env.worker(community=None).run_until_idle()
 
-    assert env.repo.run_status(run_id)["completed"] == env.repo.run_status(run_id)["total"]
+    assert (env.out / "corpus_pine.json").exists()
     corpus = load_corpus(env.out / "corpus_pine.json")
     assert corpus.search_log[-1] == {"round": "community_dates", "skipped": True}
 
 
 def test_run_log_file_records_stage_progress(env) -> None:
-    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False)
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
     log_path = pipeline.configure_run_logging(env.out, run_id)
     try:
         env.worker(community=None).run_until_idle()
@@ -227,4 +236,21 @@ def test_run_log_file_records_stage_progress(env) -> None:
     assert "▶ plan:issue 시작" in text
     assert "✔ fact_question:RQ01 완료" in text
     assert "RQ01: 검색어 1개 → 결과 1건 → 관련 1건 → 본문 확보 1건" in text
-    assert "전체 11/11 완료" in text
+    assert "전체 15/17 완료" in text  # 2 supplement requests wait for the user
+    assert "r0 BLOG: 검토 1건 → 신규 유효 1건" in text
+
+
+def test_short_channels_get_follow_up_rounds_then_a_supplement_request(env) -> None:  # spec §8, T08
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore={"max_rounds": 2, "target_valid_posts": 5})
+    env.worker(community=None).run_until_idle()
+
+    assessed = env.repo.stage_results(run_id, pipeline.OPINION_ASSESS)
+    assert sorted(assessed) == ["r0", "r1"]
+    assert assessed["r0"]["plan"]["actions"] == ["deeper_pages", "period_words"]
+    assert assessed["r1"]["plan"]["stop_reason"] == "max_rounds"
+    assert assessed["r1"]["coverage"]["BLOG"]["new_valid"] == 0  # the same post again is not new
+    waiting = {t["scope_key"]: t["error"] for t in env.repo.tasks(run_id) if t["status"] == "WAITING_USER"}
+    assert set(waiting) == {"BLOG", "CAFE"}
+    assert "목표 5건 미달" in waiting["BLOG"]
+    assert (env.out / "corpus_pine.json").exists()  # the report is not blocked by the requests

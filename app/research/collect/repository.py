@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import Connection, Engine, select
+from sqlalchemy import Connection, Engine, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.orchestration.cache import cache_key, canonical_json
@@ -22,6 +22,7 @@ from app.orchestration.models import (
     research_discoveries,
     research_document_versions,
     research_documents,
+    research_issue_documents,
     research_issues,
     research_queries,
     research_search_pages,
@@ -81,6 +82,7 @@ class CollectionRepository:
     def save_page_on(
         self, conn: Connection, query_id: str, cursor_key: str, *, status: CollectStatus, items: Iterable[SearchResult],
         raw_ref: Optional[str], next_cursor: Optional[str], errors: Iterable[str] = (), method: str = "api",
+        round_no: int = 0,
     ) -> int:
         """Store one page and its documents. Returns the number of new documents (0 if the page was stored before)."""
 
@@ -88,7 +90,7 @@ class CollectionRepository:
         now = self._clock()
         inserted = conn.execute(sqlite_insert(research_search_pages).values(
             query_id=query_id, cursor_key=cursor_key, raw_ref=raw_ref, next_cursor=next_cursor, status=status.value,
-            error="; ".join(errors) or None, item_count=len(items), fetched_at_ms=now,
+            error="; ".join(errors) or None, item_count=len(items), fetched_at_ms=now, round=round_no,
         ).on_conflict_do_nothing(index_elements=["query_id", "cursor_key"]))
         if inserted.rowcount == 0:
             return 0
@@ -149,6 +151,87 @@ class CollectionRepository:
         with self._engine.connect() as conn:
             return {name: len(conn.execute(select(table.c[next(iter(table.c.keys()))])).all())
                     for name, table in tables.items()}
+
+    # --------------------------------------------------------------- cleaning
+    def issue_documents(self, issue_id: str, purpose: str, filter_version: str) -> list[dict[str, Any]]:
+        """Every document an issue's ``purpose`` queries found, in discovery order, with its decision if any.
+
+        ``round`` is the exploration round of the page that first found it; ``result`` is that first sighting.
+        """
+
+        q, d, p = research_queries, research_discoveries, research_search_pages
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(d.c.id, d.c.document_id, d.c.item_json, p.c.round, research_documents.c.type)
+                .join(q, q.c.id == d.c.query_id)
+                .join(p, (p.c.query_id == d.c.query_id) & (p.c.cursor_key == d.c.cursor_key))
+                .join(research_documents, research_documents.c.id == d.c.document_id)
+                .where(q.c.issue_id == issue_id, q.c.purpose == purpose)
+                .order_by(p.c.round, d.c.id)
+            ).all()
+            decided = {
+                r.document_id: r for r in conn.execute(select(research_issue_documents).where(
+                    research_issue_documents.c.issue_id == issue_id,
+                    research_issue_documents.c.purpose == purpose,
+                    research_issue_documents.c.filter_version == filter_version)).all()
+            }
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if row.document_id in out:
+                continue
+            decision = decided.get(row.document_id)
+            out[row.document_id] = {
+                "document_id": row.document_id, "round": row.round, "channel": row.type,
+                "result": SearchResult.model_validate(json.loads(row.item_json)),
+                "decision": decision.decision if decision else None,
+                "reason": decision.reason if decision else None,
+            }
+        return list(out.values())
+
+    def record_decisions_on(self, conn: Connection, issue_id: str, purpose: str, filter_version: str,
+                            decisions: Iterable[dict[str, Any]]) -> None:
+        """Insert decisions; a document already decided under this filter version keeps its first decision."""
+
+        now = self._clock()
+        for item in decisions:
+            conn.execute(sqlite_insert(research_issue_documents).values(
+                issue_id=issue_id, document_id=item["document_id"], purpose=purpose, filter_version=filter_version,
+                round=item["round"], decision=item["decision"], reason=item["reason"],
+                duplicate_group=item.get("duplicate_of"), signals_json=canonical_json(item.get("signals", [])),
+                decided_at_ms=now,
+            ).on_conflict_do_nothing(index_elements=["issue_id", "document_id", "purpose", "filter_version"]))
+
+    def page_stats(self, issue_id: str, purpose: str, round_no: int) -> dict[str, dict[str, Any]]:
+        """Per channel: results reviewed in this round and page statuses other than SUCCESS."""
+
+        q, p = research_queries, research_search_pages
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(q.c.channel, p.c.status, func.count(), func.sum(p.c.item_count))
+                .join(q, q.c.id == p.c.query_id)
+                .where(q.c.issue_id == issue_id, q.c.purpose == purpose, p.c.round == round_no)
+                .group_by(q.c.channel, p.c.status)
+            ).all()
+        stats: dict[str, dict[str, Any]] = {}
+        for channel, status, pages, items in rows:
+            entry = stats.setdefault(channel, {"pages": 0, "reviewed": 0, "problems": {}})
+            entry["pages"] += pages
+            entry["reviewed"] += int(items or 0)
+            if status != CollectStatus.SUCCESS.value:
+                entry["problems"][status] = entry["problems"].get(status, 0) + pages
+        return stats
+
+    def queries_of(self, issue_id: str, purpose: str) -> list[dict[str, Any]]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(select(research_queries).where(
+                research_queries.c.issue_id == issue_id, research_queries.c.purpose == purpose)
+                .order_by(research_queries.c.round, research_queries.c.created_at_ms, research_queries.c.id)).mappings().all()
+        return [dict(r) for r in rows]
+
+    def issue_id(self, run_id: str, name: str) -> Optional[str]:
+        with self._engine.connect() as conn:
+            return conn.execute(select(research_issues.c.id).where(
+                research_issues.c.run_id == run_id, research_issues.c.name == name)).scalar_one_or_none()
 
     # ---------------------------------------------------------------- helpers
     def _upsert_document(self, conn: Connection, item: SearchResult, platform: str, key: str, now: int) -> tuple[str, int]:

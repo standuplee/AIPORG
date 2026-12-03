@@ -136,6 +136,7 @@ research_search_pages = Table(
     Column("error", Text),
     Column("item_count", Integer, nullable=False),
     Column("fetched_at_ms", BigInteger, nullable=False),
+    Column("round", Integer, nullable=False, server_default="0"),  # exploration round that fetched it (P0-C)
     UniqueConstraint("query_id", "cursor_key", name="uq_research_search_pages_cursor"),
 )
 
@@ -178,4 +179,23 @@ research_discoveries = Table(
     Column("item_json", Text, nullable=False),
     Column("observed_at_ms", BigInteger, nullable=False),
     UniqueConstraint("query_id", "document_id", "method", name="uq_research_discoveries_path"),
+)
+
+
+# --------------------------------------------------------------- P0-C clean
+research_issue_documents = Table(
+    "research_issue_documents",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("issue_id", String(32), ForeignKey("research_issues.id", ondelete="CASCADE"), nullable=False),
+    Column("document_id", String(32), ForeignKey("research_documents.id", ondelete="CASCADE"), nullable=False),
+    Column("purpose", String(32), nullable=False),
+    Column("filter_version", String(32), nullable=False),
+    Column("round", Integer, nullable=False),
+    Column("decision", String(16), nullable=False),
+    Column("reason", String(32), nullable=False),
+    Column("duplicate_group", String(32)),
+    Column("signals_json", Text, nullable=False),
+    Column("decided_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("issue_id", "document_id", "purpose", "filter_version", name="uq_research_issue_documents"),
 )

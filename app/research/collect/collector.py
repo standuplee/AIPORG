@@ -82,6 +82,21 @@ class SearchPageCollector:
         return PageResult(items, next_cursor, CollectStatus.SUCCESS, [], raw)
 
 
+class CommunityProvider:
+    """Exposes the community web-search (one search per enabled site) as a provider with one channel."""
+
+    channels = frozenset({SearchChannel.COMMUNITY})
+
+    def __init__(self, community) -> None:
+        if community is None:
+            raise ValueError("community search is not configured")
+        self.community = community
+
+    async def search(self, query: str, channel: SearchChannel, limit: int = 10, sort: str = "accuracy",
+                     page: int = 1) -> list[SearchResult]:
+        return await self.community.search(query, limit, page)
+
+
 def _retry_after(response) -> Optional[float]:
     header = response.headers.get("Retry-After") if response is not None else None
     return float(header) if header and str(header).isdigit() else None

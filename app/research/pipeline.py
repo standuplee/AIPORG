@@ -5,12 +5,15 @@ the difference is that every stage commits its result to the
 ``research_tasks`` table as soon as it finishes. A crash, a Qwen timeout or a
 closed laptop costs only the unfinished stage: ``resume`` continues from there.
 
-    plan ─┬─ collect_page × (query × engine) ─ fact_question × N ─ fact_synthesize ─ opinion_collect
-          │                                         └─ community_dates (optional)
-          └──────────────────────────────────────────── reaction_candidates ─ save_outputs
+    plan ─ collect_page × (query × engine) ─ fact_question × N ─ fact_synthesize ─ opinion_plan
+    opinion_plan ─ collect_page × (query × engine) ─ opinion_assess:r0 ─ [follow-up pages ─ opinion_assess:r1 …]
+    last opinion_assess ─ (community_dates) ─ reaction_candidates ─ save_outputs
+                        └ browser_supplement × short channel (WAITING_USER until imported)
 
-The plan stage enqueues the downstream tasks in the same transaction that
-stores the plan, so a re-planned run can never leave orphan tasks.
+Each planning stage enqueues its downstream tasks in the same transaction that
+stores its own result, so a re-run can never leave orphan tasks. Opinion
+search is a bounded loop (spec §8): every ``opinion_assess`` cleans what was
+found, measures each channel and either plans the next round or finishes.
 
 Usage:
     ./.venv/bin/python -m app.research.pipeline start --name coal --region 충청남도 \
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 from collections.abc import Callable
@@ -32,9 +36,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.orchestration.repository import ClaimedTask, TaskRepository, TaskStatus
-from app.orchestration.worker import Handler, RetryableError, TaskResult
+from app.orchestration.worker import Handler, RetryableError, TaskResult, WaitForUser
 from app.research.collect import CollectionRepository, RawStore, SearchPageCollector
-from app.research.collect.collector import TRANSIENT
+from app.research.clean import FILTER_VERSION, Cleaner, Decision
+from app.research.collect.collector import TRANSIENT, CommunityProvider
+from app.research.explore import ExploreConfig, measure, plan_next, supplement_channels
 from app.research.corpus import build_corpus, save_corpus
 from app.research.review import new_session, save_session
 from app.schemas.research import IssueInput, QueryExpansionResult, SearchPurpose
@@ -43,15 +49,18 @@ from app.search.community_dates import resolve_community_dates
 from app.search.documents import FactResearchResult, FetchedDocument
 from app.search.fetcher import fetch_documents
 from app.search.opinion import (
+    LIFE_PROMPT,
+    LifeTerms,
     OpinionCandidates,
+    _clean_terms,
+    _period_words,
     build_queries,
-    collect_corpus_adaptive,
     find_reaction_candidates,
     key_terms,
 )
 from app.search.deduplicator import deduplicate
 from app.search.schemas import SearchChannel, SearchResult
-from app.search.service import FACT_PLAN
+from app.search.service import FACT_PLAN, OPINION_PLAN
 from app.search.synthesizer import synthesize_facts
 
 logger = logging.getLogger(__name__)
@@ -60,7 +69,9 @@ PLAN = "plan"
 COLLECT_PAGE = "collect_page"
 FACT_QUESTION = "fact_question"
 FACT_SYNTHESIZE = "fact_synthesize"
-OPINION_COLLECT = "opinion_collect"
+OPINION_PLAN_STAGE = "opinion_plan"
+OPINION_ASSESS = "opinion_assess"
+BROWSER_SUPPLEMENT = "browser_supplement"
 COMMUNITY_DATES = "community_dates"
 REACTION_CANDIDATES = "reaction_candidates"
 SAVE_OUTPUTS = "save_outputs"
@@ -75,6 +86,7 @@ def start_issue_run(
     *,
     max_questions: Optional[int] = None,
     with_community: bool = True,
+    explore: Optional[dict[str, Any]] = None,
 ) -> str:
     """Create a run with only its plan task; the plan stage adds the rest."""
 
@@ -84,6 +96,7 @@ def start_issue_run(
         "out_dir": str(out_dir),
         "max_questions": max_questions,
         "with_community": with_community,
+        "explore": ExploreConfig.from_dict(explore).to_dict(),
     }
     run_id = repo.create_run(config)
     repo.enqueue(run_id, PLAN, ISSUE_SCOPE, {})
@@ -114,6 +127,40 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
 
     def fact_queries(plan: QueryExpansionResult, question_id: str) -> list[str]:
         return [q.query for q in fact_query_objects(plan, question_id)]
+
+    def provider_named(name: str):
+        if name == "community":
+            return CommunityProvider(search.community)
+        return search.providers[name]
+
+    def opinion_engines() -> list[tuple[str, SearchChannel, str]]:
+        engines = list(OPINION_PLAN)
+        if getattr(search, "community", None) is not None:
+            engines.append(("community", SearchChannel.COMMUNITY, "accuracy"))
+        return engines
+
+    def enqueue_pages(conn, task: ClaimedTask, query_id: str, cursors, round_no: int, limit: int) -> list[str]:
+        return [repo.enqueue_on(conn, task.run_id, COLLECT_PAGE, f"{query_id}:{cursor}",
+                                {"query_id": query_id, "cursor": str(cursor), "limit": limit, "round": round_no},
+                                depends_on=[task.id])
+                for cursor in cursors]
+
+    def enqueue_opinion_queries(conn, task: ClaimedTask, issue_id: str, texts: list[str], round_no: int,
+                                channels: Optional[set[str]], limit: int, reason: str) -> list[str]:
+        pages = []
+        for text in texts:
+            for provider, channel, sort in opinion_engines():
+                if channels is not None and channel.value not in channels:
+                    continue
+                query_id = collection.ensure_query_on(
+                    conn, issue_id, purpose=SearchPurpose.OPINION_CORPUS.value, provider=provider,
+                    channel=channel.value, sort=sort, text=text, round_no=round_no, reason=reason)
+                pages += enqueue_pages(conn, task, query_id, ["1"], round_no, limit)
+        return pages
+
+    def opinion_documents(task: ClaimedTask) -> tuple[str, list[dict[str, Any]]]:
+        issue_id = collection.issue_id(task.run_id, issue_of(task).issue)
+        return issue_id, collection.issue_documents(issue_id, SearchPurpose.OPINION_CORPUS.value, FILTER_VERSION)
 
     def plan_stage(task: ClaimedTask) -> TaskResult:
         cfg = config(task)
@@ -147,19 +194,15 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
             synth = repo.enqueue_on(conn, run_id, FACT_SYNTHESIZE, ISSUE_SCOPE,
                                     {"question_ids": [q.id for q in questions]},
                                     depends_on=[task.id, *question_tasks])
-            last = repo.enqueue_on(conn, run_id, OPINION_COLLECT, ISSUE_SCOPE, {}, depends_on=[synth])
-            if cfg["with_community"]:
-                last = repo.enqueue_on(conn, run_id, COMMUNITY_DATES, ISSUE_SCOPE, {}, depends_on=[last])
-            reactions = repo.enqueue_on(conn, run_id, REACTION_CANDIDATES, ISSUE_SCOPE, {}, depends_on=[last])
-            repo.enqueue_on(conn, run_id, SAVE_OUTPUTS, ISSUE_SCOPE,
-                            {"name": cfg["name"], "out_dir": cfg["out_dir"]}, depends_on=[reactions])
+            repo.enqueue_on(conn, run_id, OPINION_PLAN_STAGE, ISSUE_SCOPE, {}, depends_on=[synth])
 
         return TaskResult(plan.model_dump(mode="json"), writes=enqueue_downstream)
 
     def collect_page_stage(task: ClaimedTask) -> TaskResult:
         query = collection.get_query(task.payload["query_id"])
         cursor = task.payload["cursor"]
-        collector = SearchPageCollector(search.providers[query["provider"]], limit=10, max_pages=1)
+        collector = SearchPageCollector(provider_named(query["provider"]), limit=task.payload.get("limit", 10),
+                                        max_pages=int(cursor))  # follow-up pages are planned by opinion_assess
         page = collector.search(query["text"], SearchChannel(query["channel"]), query["sort"], cursor)
         label = f"{query['provider']}/{query['channel']}/{query['sort']} '{query['text']}' p{cursor}"
         if page.status in TRANSIENT and task.attempt < task.max_attempts:
@@ -171,7 +214,8 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
 
         def save_page(conn) -> None:
             collection.save_page_on(conn, query["id"], cursor, status=page.status, items=page.items,
-                                    raw_ref=raw_ref, next_cursor=page.next_cursor, errors=page.errors)
+                                    raw_ref=raw_ref, next_cursor=page.next_cursor, errors=page.errors,
+                                    round_no=task.payload.get("round", 0))
 
         return TaskResult({"status": page.status.value, "items": len(page.items), "next_cursor": page.next_cursor,
                            "raw_ref": raw_ref}, writes=save_page)
@@ -222,44 +266,163 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
             "fetched": [d.model_dump(mode="json") for d in fetched.values()],
         })
 
-    def opinion_collect_stage(task: ClaimedTask) -> TaskResult:
-        issue, plan = issue_of(task), plan_of(task)
+    def opinion_plan_stage(task: ClaimedTask) -> TaskResult:
+        cfg, issue = config(task), issue_of(task)
+        explore = ExploreConfig.from_dict(cfg.get("explore"))
         fact = FactResearchResult.model_validate(_synth(repo, task)["fact"])
         queries = build_queries(issue, fact)
-        corpus, dropped, search_log = _run(collect_corpus_adaptive(
-            search, issue, queries, key_terms(issue, plan.decomposition), qwen=qwen, fact=fact))
-        logger.info("  여론 수집: 질의 %d개 → 코퍼스 %d건, 제외 %d건 (%s)", len(queries), len(corpus),
-                    sum(dropped.values()), ", ".join(f"{k} {v}" for k, v in dropped.items()) or "없음")
+        engines = opinion_engines()
+        logger.info("  여론 탐색 계획: 중립 질의 %d개 × 엔진 %d개 (%s)", len(queries), len(engines),
+                    ", ".join(f"{p}/{c.value}" for p, c, _ in engines))
+
+        def enqueue_round0(conn) -> None:
+            issue_id = collection.ensure_issue_on(conn, task.run_id, issue.issue)
+            pages = enqueue_opinion_queries(conn, task, issue_id, queries, 0, None, explore.per_query_limit,
+                                            "base neutral query")
+            repo.enqueue_on(conn, task.run_id, OPINION_ASSESS, "r0", {"round": 0}, depends_on=[task.id, *pages])
+
+        return TaskResult({"queries": queries}, writes=enqueue_round0)
+
+    def opinion_assess_stage(task: ClaimedTask) -> TaskResult:
+        cfg, issue, plan = config(task), issue_of(task), plan_of(task)
+        explore = ExploreConfig.from_dict(cfg.get("explore"))
+        round_no = task.payload["round"]
+        purpose = SearchPurpose.OPINION_CORPUS.value
+        issue_id, docs = opinion_documents(task)
+
+        cleaner = Cleaner(issue, key_terms(issue, plan.decomposition))
+        for doc in docs:
+            if doc["decision"] in (Decision.ACCEPTED.value, Decision.HELD.value):
+                cleaner.remember(doc["document_id"], doc["result"])
+        undecided = [d for d in docs if d["decision"] is None]
+        cleaner.observe([d["result"] for d in undecided])
+        decisions = []
+        for doc in undecided:
+            judgement = cleaner.judge(doc["document_id"], doc["result"])
+            doc["decision"], doc["reason"] = judgement.decision.value, judgement.reason.value
+            decisions.append({"document_id": doc["document_id"], "round": doc["round"], "decision": doc["decision"],
+                              "reason": doc["reason"], "duplicate_of": judgement.duplicate_of,
+                              "signals": judgement.signals})
+
+        channels = sorted({c.value for _, c, _ in opinion_engines()})
+        cov = measure(round_no, docs, collection.page_stats(issue_id, purpose, round_no), channels)
+        nxt = plan_next(explore, round_no, cov)
+        for ch, c in cov.items():
+            logger.info("  r%d %s: 검토 %d건 → 신규 유효 %d건, 누적 유효 %d건·날짜 미상 %d건, 기간 적합 %s, 관련 %s, 광고 %s%s",
+                        round_no, ch, c.reviewed, c.new_valid, c.accepted, c.held, _pct(c.period_fit),
+                        _pct(c.relevance), _pct(c.spam_share), f", 접근 문제 {c.problems}" if c.problems else "")
+
+        base_queries = repo.stage_results(task.run_id, OPINION_PLAN_STAGE)[ISSUE_SCOPE]["queries"]
+        short = set(nxt.short_channels)
+        follow_texts: list[str] = []
+        deeper: list[str] = []
+        if "deeper_pages" in nxt.actions:
+            deeper = [q["id"] for q in collection.queries_of(issue_id, purpose)
+                      if q["round"] == 0 and q["channel"] in short]
+        if "period_words" in nxt.actions:
+            follow_texts += [f"{q} {w}" for q in base_queries[:2] for w in _period_words(issue)[:2]]
+        if "policy_life_terms" in nxt.actions:
+            follow_texts += policy_life_queries(task, issue, base_queries)
+        follow_texts = [t for t in dict.fromkeys(follow_texts)][:explore.max_queries_per_round]
+
+        stop_reason = nxt.stop_reason
+        if stop_reason is None and not (deeper or follow_texts):
+            stop_reason = "no_followup"
+        supplements = supplement_channels(explore, cov) if stop_reason else {}
+        if stop_reason:
+            logger.info("  여론 탐색 종료 (r%d, %s); 보완 요청 채널: %s", round_no, stop_reason,
+                        ", ".join(f"{k}({v})" for k, v in supplements.items()) or "없음")
+        else:
+            logger.info("  r%d 추가 탐색: 부족 채널 %s, 깊은 페이지 %d개 질의, 새 질의 %d개 (%s)", round_no + 1,
+                        ", ".join(sorted(short)), len(deeper), len(follow_texts), ", ".join(nxt.actions))
+
+        def write(conn) -> None:
+            collection.record_decisions_on(conn, issue_id, purpose, FILTER_VERSION, decisions)
+            if stop_reason is None:
+                pages = []
+                for query_id in deeper:
+                    pages += enqueue_pages(conn, task, query_id, explore.deep_pages, round_no + 1,
+                                           explore.per_query_limit)
+                pages += enqueue_opinion_queries(conn, task, issue_id, follow_texts, round_no + 1, short,
+                                                 explore.per_query_limit, ",".join(nxt.actions))
+                repo.enqueue_on(conn, task.run_id, OPINION_ASSESS, f"r{round_no + 1}", {"round": round_no + 1},
+                                depends_on=[task.id, *pages])
+                return
+            last = task.id
+            if cfg["with_community"]:
+                last = repo.enqueue_on(conn, task.run_id, COMMUNITY_DATES, ISSUE_SCOPE, {}, depends_on=[last])
+            reactions = repo.enqueue_on(conn, task.run_id, REACTION_CANDIDATES, ISSUE_SCOPE, {}, depends_on=[last])
+            repo.enqueue_on(conn, task.run_id, SAVE_OUTPUTS, ISSUE_SCOPE,
+                            {"name": cfg["name"], "out_dir": cfg["out_dir"]}, depends_on=[reactions])
+            for channel, reason in supplements.items():
+                repo.enqueue_on(conn, task.run_id, BROWSER_SUPPLEMENT, channel,
+                                {"channel": channel, "reason": reason}, depends_on=[task.id])
+
         return TaskResult({
-            "queries": queries,
-            "corpus": [_dump_result(r) for r in corpus],
-            "dropped": dict(dropped),
-            "search_log": search_log,
-        })
+            "round": round_no,
+            "decided": len(decisions),
+            "coverage": {ch: c.to_dict() for ch, c in cov.items()},
+            "plan": {**nxt.to_dict(), "stop_reason": stop_reason},
+            "follow_up": {"deeper_query_ids": deeper, "queries": follow_texts},
+            "supplements": supplements,
+        }, writes=write)
+
+    def policy_life_queries(task: ClaimedTask, issue: IssueInput, base_queries: list[str]) -> list[str]:
+        """Round 2: policy names from the fact research and everyday terms (Qwen), checked in code."""
+
+        fact = FactResearchResult.model_validate(_synth(repo, task)["fact"])
+        aliases = set(_region_aliases(issue.region))
+        policy = [t for t in [*fact.organizations, *fact.locations] if t not in aliases]
+        try:
+            life = _run(qwen.chat(LIFE_PROMPT, json.dumps({"issue": issue.issue, "region": issue.region},
+                                                          ensure_ascii=False), LifeTerms)).terms
+        except Exception:  # noqa: BLE001 - widening is best effort; policy terms still apply
+            logger.warning("  생활어 생성 실패: 정책 용어만 사용", exc_info=True)
+            life = []
+        extra = _clean_terms([*policy[:4], *life], issue, 8)
+        return [f"{base_queries[0]} {t}" for t in extra] if base_queries else []
+
+    def opinion_corpus(task: ClaimedTask) -> tuple[list[SearchResult], dict[str, int]]:
+        """Accepted and undated (held) posts in discovery order, plus exclusion reason counts."""
+
+        _, docs = opinion_documents(task)
+        corpus = [d["result"] for d in docs if d["decision"] in (Decision.ACCEPTED.value, Decision.HELD.value)]
+        excluded: dict[str, int] = {}
+        for d in docs:
+            if d["decision"] in (Decision.EXCLUDED.value, Decision.REVIEW.value):
+                excluded[d["reason"].lower()] = excluded.get(d["reason"].lower(), 0) + 1
+        return corpus, excluded
 
     def community_dates_stage(task: ClaimedTask) -> TaskResult:
-        collected = _one(repo.stage_results(task.run_id, OPINION_COLLECT), OPINION_COLLECT)
+        corpus, _ = opinion_corpus(task)
         if community is None:  # run started with community, resumed without a collector
-            return TaskResult({**collected, "search_log": [*collected["search_log"],
-                                                            {"round": "community_dates", "skipped": True}]})
-        corpus = [SearchResult.model_validate(r) for r in collected["corpus"]]
+            return TaskResult({"corpus": [_dump_result(r) for r in corpus],
+                               "log": {"round": "community_dates", "skipped": True}})
         corpus, dates = _run(resolve_community_dates(community, corpus, issue_of(task)))
         logger.info("  커뮤니티 게시일: %s", ", ".join(f"{k} {v}" for k, v in dates.items()))
-        return TaskResult({
-            **collected,
-            "corpus": [_dump_result(r) for r in corpus],
-            "search_log": [*collected["search_log"], {"round": "community_dates", **dates}],
-        })
+        return TaskResult({"corpus": [_dump_result(r) for r in corpus], "log": {"round": "community_dates", **dates}})
 
     def reaction_candidates_stage(task: ClaimedTask) -> TaskResult:
         issue, plan = issue_of(task), plan_of(task)
-        collected = _opinion(repo, task)
-        corpus = [SearchResult.model_validate(r) for r in collected["corpus"]]
-        found = _run(find_reaction_candidates(qwen, issue, collected["queries"], corpus, collected["dropped"],
-                                              list(plan.protected_terms)))
+        corpus, excluded = opinion_corpus(task)
+        search_log = [{"round": r["round"], "coverage": r["coverage"], "plan": r["plan"], "follow_up": r["follow_up"],
+                       "supplements": r["supplements"]}
+                      for _, r in sorted(repo.stage_results(task.run_id, OPINION_ASSESS).items(),
+                                         key=lambda kv: kv[1]["round"])]
+        dated = repo.stage_results(task.run_id, COMMUNITY_DATES).get(ISSUE_SCOPE)
+        if dated is not None:
+            corpus = [SearchResult.model_validate(r) for r in dated["corpus"]]
+            search_log.append(dated["log"])
+        queries = list(dict.fromkeys(q["text"] for q in collection.queries_of(
+            collection.issue_id(task.run_id, issue.issue), SearchPurpose.OPINION_CORPUS.value)))
+        found = _run(find_reaction_candidates(qwen, issue, queries, corpus, excluded, list(plan.protected_terms)))
         logger.info("  반응 후보: 코퍼스 %d건 → 관련 글 %d건, 반응 후보 %d건", len(corpus),
                     len(found.discussion_posts), len(found.candidates))
-        return TaskResult({"found": found.model_dump(mode="json"), "search_log": collected["search_log"]})
+        return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log})
+
+    def browser_supplement_stage(task: ClaimedTask) -> TaskResult:
+        raise WaitForUser(f"{task.payload['channel']}: {task.payload['reason']} — "
+                          "Chrome 확장·수동 수집 자료를 import해 보완 필요")
 
     def save_outputs_stage(task: ClaimedTask) -> TaskResult:
         issue = issue_of(task)
@@ -290,7 +453,9 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         COLLECT_PAGE: collect_page_stage,
         FACT_QUESTION: fact_question_stage,
         FACT_SYNTHESIZE: fact_synthesize_stage,
-        OPINION_COLLECT: opinion_collect_stage,
+        OPINION_PLAN_STAGE: opinion_plan_stage,
+        OPINION_ASSESS: opinion_assess_stage,
+        BROWSER_SUPPLEMENT: browser_supplement_stage,
         COMMUNITY_DATES: community_dates_stage,
         REACTION_CANDIDATES: reaction_candidates_stage,
         SAVE_OUTPUTS: save_outputs_stage,
@@ -360,11 +525,14 @@ def _synth(repo: TaskRepository, task: ClaimedTask) -> dict[str, Any]:
     return _one(repo.stage_results(task.run_id, FACT_SYNTHESIZE), FACT_SYNTHESIZE)
 
 
-def _opinion(repo: TaskRepository, task: ClaimedTask) -> dict[str, Any]:
-    dated = repo.stage_results(task.run_id, COMMUNITY_DATES)
-    if ISSUE_SCOPE in dated:
-        return dated[ISSUE_SCOPE]
-    return _one(repo.stage_results(task.run_id, OPINION_COLLECT), OPINION_COLLECT)
+def _region_aliases(region: str) -> list[str]:
+    from app.research.query.regions import REGION_ALIASES
+
+    return REGION_ALIASES.get(region, [region])
+
+
+def _pct(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value:.0%}"
 
 
 def _atomic_write(path: Path, write: Callable[[Path], None]) -> Path:
