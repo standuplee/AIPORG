@@ -110,6 +110,11 @@ class TaskRepository:
         self._engine = engine
         self._clock = clock
 
+    @property
+    def engine(self) -> Engine:
+        """Shared with the other research repositories so their writes can join a task's transaction."""
+        return self._engine
+
     # ------------------------------------------------------------------ runs
     def create_run(self, config: dict[str, Any]) -> str:
         run_id = uuid.uuid4().hex

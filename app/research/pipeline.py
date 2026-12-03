@@ -5,7 +5,7 @@ the difference is that every stage commits its result to the
 ``research_tasks`` table as soon as it finishes. A crash, a Qwen timeout or a
 closed laptop costs only the unfinished stage: ``resume`` continues from there.
 
-    plan ─┬─ fact_question × N ─ fact_synthesize ─ opinion_collect
+    plan ─┬─ collect_page × (query × engine) ─ fact_question × N ─ fact_synthesize ─ opinion_collect
           │                                         └─ community_dates (optional)
           └──────────────────────────────────────────── reaction_candidates ─ save_outputs
 
@@ -33,6 +33,8 @@ from typing import Any, Optional
 
 from app.orchestration.repository import ClaimedTask, TaskRepository, TaskStatus
 from app.orchestration.worker import Handler, RetryableError, TaskResult
+from app.research.collect import CollectionRepository, RawStore, SearchPageCollector
+from app.research.collect.collector import TRANSIENT
 from app.research.corpus import build_corpus, save_corpus
 from app.research.review import new_session, save_session
 from app.schemas.research import IssueInput, QueryExpansionResult, SearchPurpose
@@ -47,12 +49,15 @@ from app.search.opinion import (
     find_reaction_candidates,
     key_terms,
 )
-from app.search.schemas import SearchResult
+from app.search.deduplicator import deduplicate
+from app.search.schemas import SearchChannel, SearchResult
+from app.search.service import FACT_PLAN
 from app.search.synthesizer import synthesize_facts
 
 logger = logging.getLogger(__name__)
 
 PLAN = "plan"
+COLLECT_PAGE = "collect_page"
 FACT_QUESTION = "fact_question"
 FACT_SYNTHESIZE = "fact_synthesize"
 OPINION_COLLECT = "opinion_collect"
@@ -85,8 +90,11 @@ def start_issue_run(
     return run_id
 
 
-def build_handlers(repo: TaskRepository, *, qwen, search, community=None) -> dict[str, Handler]:
+def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
+                   collection: Optional[CollectionRepository] = None) -> dict[str, Handler]:
     """Stage handlers. Each reads upstream results from the repository, never from memory."""
+
+    collection = collection or CollectionRepository(repo.engine)
 
     def config(task: ClaimedTask) -> dict[str, Any]:
         return repo.run_config(task.run_id)
@@ -100,9 +108,12 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None) -> dic
     def questions_of(task: ClaimedTask, plan: QueryExpansionResult):
         return plan.research_questions[:config(task)["max_questions"]]
 
-    def fact_queries(plan: QueryExpansionResult, question_id: str) -> list[str]:
-        return [q.query for q in plan.queries
+    def fact_query_objects(plan: QueryExpansionResult, question_id: str):
+        return [q for q in plan.queries
                 if q.research_question_id == question_id and q.search_purpose is not SearchPurpose.OPINION_CORPUS]
+
+    def fact_queries(plan: QueryExpansionResult, question_id: str) -> list[str]:
+        return [q.query for q in fact_query_objects(plan, question_id)]
 
     def plan_stage(task: ClaimedTask) -> TaskResult:
         cfg = config(task)
@@ -115,10 +126,24 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None) -> dic
 
         def enqueue_downstream(conn) -> None:
             run_id = task.run_id
-            question_tasks = [
-                repo.enqueue_on(conn, run_id, FACT_QUESTION, q.id, {"question_id": q.id}, depends_on=[task.id])
-                for q in questions if fact_queries(plan, q.id)
-            ]
+            issue_id = collection.ensure_issue_on(conn, run_id, cfg["issue"]["issue"])
+            question_tasks = []
+            for q in questions:
+                queries, page_tasks = [], []
+                for query in fact_query_objects(plan, q.id):
+                    ids = []
+                    for provider, channel, sort in FACT_PLAN:  # same engines as SearchService.search_fact
+                        query_id = collection.ensure_query_on(
+                            conn, issue_id, purpose=query.search_purpose.value, provider=provider,
+                            channel=channel.value, sort=sort, text=query.query)
+                        ids.append(query_id)
+                        page_tasks.append(repo.enqueue_on(conn, run_id, COLLECT_PAGE, f"{query_id}:1",
+                                                          {"query_id": query_id, "cursor": "1"}, depends_on=[task.id]))
+                    queries.append({"text": query.query, "query_ids": ids})
+                if queries:
+                    question_tasks.append(repo.enqueue_on(conn, run_id, FACT_QUESTION, q.id,
+                                                          {"question_id": q.id, "queries": queries},
+                                                          depends_on=[task.id, *page_tasks]))
             synth = repo.enqueue_on(conn, run_id, FACT_SYNTHESIZE, ISSUE_SCOPE,
                                     {"question_ids": [q.id for q in questions]},
                                     depends_on=[task.id, *question_tasks])
@@ -131,12 +156,32 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None) -> dic
 
         return TaskResult(plan.model_dump(mode="json"), writes=enqueue_downstream)
 
+    def collect_page_stage(task: ClaimedTask) -> TaskResult:
+        query = collection.get_query(task.payload["query_id"])
+        cursor = task.payload["cursor"]
+        collector = SearchPageCollector(search.providers[query["provider"]], limit=10, max_pages=1)
+        page = collector.search(query["text"], SearchChannel(query["channel"]), query["sort"], cursor)
+        label = f"{query['provider']}/{query['channel']}/{query['sort']} '{query['text']}' p{cursor}"
+        if page.status in TRANSIENT and task.attempt < task.max_attempts:
+            raise RetryableError(f"{label}: {page.status.value} {'; '.join(page.errors)}",
+                                 retry_after_s=page.retry_after_s)
+        raw_ref = RawStore(Path(config(task)["out_dir"]) / "raw").put(page.raw) if page.raw is not None else None
+        logger.info("  수집 %s: %s %d건%s", label, page.status.value, len(page.items),
+                    f" ({'; '.join(page.errors)})" if page.errors else "")
+
+        def save_page(conn) -> None:
+            collection.save_page_on(conn, query["id"], cursor, status=page.status, items=page.items,
+                                    raw_ref=raw_ref, next_cursor=page.next_cursor, errors=page.errors)
+
+        return TaskResult({"status": page.status.value, "items": len(page.items), "next_cursor": page.next_cursor,
+                           "raw_ref": raw_ref}, writes=save_page)
+
     def fact_question_stage(task: ClaimedTask) -> TaskResult:
         issue, plan = issue_of(task), plan_of(task)
         question = next(q for q in plan.research_questions if q.id == task.payload["question_id"])
         hits: dict[str, SearchResult] = {}
-        for text in fact_queries(plan, question.id):  # sequential: gentle on the free API quotas
-            for result in _run(search.search_fact(text)):
+        for query in task.payload["queries"]:  # stored pages, in the order search_fact would have merged them
+            for result in deduplicate(collection.discovered_results(query["query_ids"])):
                 hits.setdefault(result.result_id, result)
         analysis = _run(analyze_results(qwen, issue, plan.decomposition, question, list(hits.values())))
         picked = [a.result for a in select_for_fetch(analysis)]
@@ -242,6 +287,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None) -> dic
 
     handlers = {
         PLAN: plan_stage,
+        COLLECT_PAGE: collect_page_stage,
         FACT_QUESTION: fact_question_stage,
         FACT_SYNTHESIZE: fact_synthesize_stage,
         OPINION_COLLECT: opinion_collect_stage,

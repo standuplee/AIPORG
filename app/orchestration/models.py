@@ -90,3 +90,92 @@ research_llm_results = Table(
     Column("duration_ms", Integer),
     Column("created_at_ms", BigInteger, nullable=False),
 )
+
+
+# ----------------------------------------------------------- P0-B collection
+# Spec §6·§12: search runs page by page; each page, its raw payload and the
+# documents it found are committed together. A document found by several
+# queries is stored once; every discovery path is kept.
+
+research_issues = Table(
+    "research_issues",
+    orchestration_metadata,
+    Column("id", String(32), primary_key=True),
+    Column("run_id", String(32), ForeignKey("research_runs.id", ondelete="CASCADE"), nullable=False),
+    Column("name", String(512), nullable=False),
+    UniqueConstraint("run_id", "name", name="uq_research_issues_name"),
+)
+
+research_queries = Table(
+    "research_queries",
+    orchestration_metadata,
+    Column("id", String(32), primary_key=True),
+    Column("issue_id", String(32), ForeignKey("research_issues.id", ondelete="CASCADE"), nullable=False),
+    Column("purpose", String(32), nullable=False),
+    Column("provider", String(32), nullable=False),
+    Column("channel", String(32), nullable=False),
+    Column("sort", String(16), nullable=False),
+    Column("round", Integer, nullable=False),
+    Column("text", String(1024), nullable=False),
+    Column("query_hash", String(64), nullable=False),
+    Column("parent_id", String(32)),
+    Column("reason", Text),
+    Column("created_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("issue_id", "query_hash", name="uq_research_queries_hash"),
+)
+
+research_search_pages = Table(
+    "research_search_pages",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("query_id", String(32), ForeignKey("research_queries.id", ondelete="CASCADE"), nullable=False),
+    Column("cursor_key", String(64), nullable=False),
+    Column("raw_ref", String(256)),
+    Column("next_cursor", String(64)),
+    Column("status", String(24), nullable=False),
+    Column("error", Text),
+    Column("item_count", Integer, nullable=False),
+    Column("fetched_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("query_id", "cursor_key", name="uq_research_search_pages_cursor"),
+)
+
+research_documents = Table(
+    "research_documents",
+    orchestration_metadata,
+    Column("id", String(32), primary_key=True),
+    Column("platform", String(32), nullable=False),
+    Column("external_key", String(1024), nullable=False),
+    Column("canonical_url", String(2048)),
+    Column("type", String(32), nullable=False),
+    Column("published_at_ms", BigInteger),
+    Column("collected_at_ms", BigInteger, nullable=False),
+    Column("content_hash", String(64), nullable=False),
+    UniqueConstraint("platform", "external_key", name="uq_research_documents_key"),
+)
+
+research_document_versions = Table(
+    "research_document_versions",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("document_id", String(32), ForeignKey("research_documents.id", ondelete="CASCADE"), nullable=False),
+    Column("content_hash", String(64), nullable=False),
+    Column("title", Text, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("raw_ref", String(256)),
+    Column("created_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("document_id", "content_hash", name="uq_research_document_versions_hash"),
+)
+
+research_discoveries = Table(
+    "research_discoveries",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("query_id", String(32), ForeignKey("research_queries.id", ondelete="CASCADE"), nullable=False),
+    Column("document_id", String(32), ForeignKey("research_documents.id", ondelete="CASCADE"), nullable=False),
+    Column("method", String(32), nullable=False),
+    Column("cursor_key", String(64), nullable=False),
+    Column("rank", Integer, nullable=False),
+    Column("item_json", Text, nullable=False),
+    Column("observed_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("query_id", "document_id", "method", name="uq_research_discoveries_path"),
+)

@@ -61,10 +61,21 @@ def env(monkeypatch, tmp_path: Path):
             calls["expand"] += 1
             return _plan()
 
+    class Provider:
+        def __init__(self, name, channels):
+            self.name, self.channels = name, frozenset(channels)
+
+        async def search(self, query, channel, limit=10, sort="accuracy", page=1):
+            calls["provider"] += 1
+            if self.name == "naver" and channel is SearchChannel.NEWS and sort == "accuracy":
+                return [_hit(int(query[1:]))]
+            return []
+
     class Search:
-        async def search_fact(self, text, limit=10):
-            calls["search"] += 1
-            return [_hit(int(text[1:]))]
+        providers = {
+            "naver": Provider("naver", [SearchChannel.NEWS, SearchChannel.WEB, SearchChannel.BLOG]),
+            "daum": Provider("daum", [SearchChannel.WEB, SearchChannel.BLOG, SearchChannel.CAFE]),
+        }
 
     async def analyze_results(qwen, issue, decomposition, question, results):
         calls[f"analyze:{question.id}"] += 1
@@ -131,7 +142,8 @@ def test_full_run_writes_session_and_corpus(env) -> None:
     env.worker().run_until_idle()
 
     status = env.repo.run_status(run_id)
-    assert status["completed"] == status["total"] == 1 + 10 + 5  # plan, 10 fact questions (RQ10 is opinion-only), 5 stages
+    # plan, 10 fact questions (RQ10 is opinion-only) × 1 query × 5 engine pages, 10 question tasks, 5 stages
+    assert status["completed"] == status["total"] == 1 + 50 + 10 + 5
     session = load_session(env.out / "session_pine.json")
     corpus = load_corpus(env.out / "corpus_pine.json")
     assert session.issue == ISSUE
@@ -140,6 +152,7 @@ def test_full_run_writes_session_and_corpus(env) -> None:
     assert kinds == Counter({"FACT": 10, "OPINION": 1})
     assert corpus.search_log[-1]["round"] == "community_dates"
     assert not list(env.out.glob("*.tmp"))
+    assert list((env.out / "raw").rglob("*.json"))  # every page's raw payload is kept
 
 
 def test_failure_reruns_only_the_unfinished_stages(env) -> None:
@@ -152,12 +165,14 @@ def test_failure_reruns_only_the_unfinished_stages(env) -> None:
     assert not (env.out / "session_pine.json").exists()
     analyzed = sum(v for k, v in env.calls.items() if k.startswith("analyze:"))
     assert analyzed == 10
+    searched = env.calls["provider"]
 
     env.repo.requeue(run_id, [TaskStatus.FAILED_FINAL])
     env.worker().run_until_idle()
 
-    assert env.repo.run_status(run_id)["completed"] == 16
+    assert env.repo.run_status(run_id)["completed"] == 66
     assert env.calls["expand"] == 1
+    assert env.calls["provider"] == searched  # stored pages are not fetched again
     assert sum(v for k, v in env.calls.items() if k.startswith("analyze:")) == 10  # question work kept
     assert env.calls["synth"] == 2
     assert (env.out / "session_pine.json").exists()
@@ -212,4 +227,4 @@ def test_run_log_file_records_stage_progress(env) -> None:
     assert "▶ plan:issue 시작" in text
     assert "✔ fact_question:RQ01 완료" in text
     assert "RQ01: 검색어 1개 → 결과 1건 → 관련 1건 → 본문 확보 1건" in text
-    assert "전체 6/6 완료" in text
+    assert "전체 11/11 완료" in text
