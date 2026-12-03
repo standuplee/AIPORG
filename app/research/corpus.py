@@ -13,7 +13,8 @@ from app.search.opinion import DiscussionPost
 from app.search.schemas import SearchResult
 from app.search.signals import source_type
 
-_OPINION_SOURCE = {"BLOG": "BLOG", "CAFE": "COMMUNITY", "COMMUNITY": "COMMUNITY"}
+_OPINION_SOURCE = {"BLOG": "BLOG", "CAFE": "COMMUNITY", "COMMUNITY": "COMMUNITY",
+                   "YOUTUBE": "VIDEO", "X": "SOCIAL", "INSTAGRAM": "SOCIAL"}
 
 
 class CorpusItem(SchemaBase):

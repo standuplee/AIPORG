@@ -21,6 +21,10 @@ def map_channel(item: CorpusItem) -> ChannelType | None:
         return ChannelType.COMMUNITY
     if item.channel == "WEB" and item.source_type == "NEWS":
         return ChannelType.NEWS
+    if item.channel == "YOUTUBE":  # imported videos and comments
+        return ChannelType.VIDEO
+    if item.channel in ("X", "INSTAGRAM"):
+        return ChannelType.SOCIAL
     return None
 
 

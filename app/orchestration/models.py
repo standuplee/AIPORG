@@ -241,3 +241,75 @@ research_import_items = Table(
     Column("identity_uncertain", Integer, nullable=False, server_default="0"),
     Column("received_at_ms", BigInteger, nullable=False),
 )
+
+
+# ---------------------------------------------------- P0-E findings & review
+# Facts, discussion topics and reactions are versioned per issue; every
+# version keeps its payload. Evidence links a finding to the document it
+# rests on (with the verbatim quote for reactions). Reviews are append-only.
+
+
+def _finding_table(name: str) -> Table:
+    return Table(
+        name,
+        orchestration_metadata,
+        Column("id", String(32), primary_key=True),
+        Column("issue_id", String(32), ForeignKey("research_issues.id", ondelete="CASCADE"), nullable=False),
+        Column("entity_key", String(512), nullable=False),
+        Column("version", Integer, nullable=False),
+        Column("payload_json", Text, nullable=False),
+        Column("payload_hash", String(64), nullable=False),
+        Column("status", String(16), nullable=False),  # PENDING | APPROVED | EXCLUDED | HELD
+        Column("status_reason", Text),
+        Column("created_at_ms", BigInteger, nullable=False),
+        UniqueConstraint("issue_id", "entity_key", "version", name=f"uq_{name}_version"),
+    )
+
+
+research_facts = _finding_table("research_facts")
+research_topics = _finding_table("research_topics")
+research_reactions = _finding_table("research_reactions")
+
+research_evidence = Table(
+    "research_evidence",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("entity_type", String(16), nullable=False),  # fact | topic | reaction
+    Column("entity_id", String(32), nullable=False),
+    Column("document_id", String(32), ForeignKey("research_documents.id", ondelete="SET NULL")),
+    Column("result_id", String(32)),
+    Column("quote", Text),
+    Column("quote_verified", Integer, nullable=False, server_default="0"),
+    Column("locator", String(512)),
+)
+
+research_reviews = Table(
+    "research_reviews",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("entity_type", String(16), nullable=False),
+    Column("entity_id", String(32), nullable=False),
+    Column("entity_version", Integer, nullable=False),
+    Column("decision", String(16), nullable=False),  # APPROVED | EXCLUDED | HELD
+    Column("reason", Text),
+    Column("reviewer", String(128)),
+    Column("reviewed_at_ms", BigInteger, nullable=False),
+)
+
+research_llm_calls = Table(
+    "research_llm_calls",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(32)),
+    Column("task_id", String(32)),
+    Column("stage", String(64)),
+    Column("model_id", String(256)),
+    Column("prompt_hash", String(64)),  # SHA-256 of the system prompt: changes when the prompt changes
+    Column("schema_name", String(128)),
+    Column("input_hash", String(64)),
+    Column("output_hash", String(64)),
+    Column("duration_ms", Integer, nullable=False),
+    Column("ok", Integer, nullable=False),
+    Column("error", Text),
+    Column("at_ms", BigInteger, nullable=False),
+)

@@ -275,6 +275,44 @@ class ImportRepository:
                                 .where(b.c.run_id == run_id).order_by(i.c.received_at_ms, i.c.item_key)).mappings().all()
         return [dict(r) for r in rows]
 
+    def analysis_documents(self, run_id: str) -> tuple[list[tuple[str, "SearchResult"]], dict[str, int]]:
+        """Imported documents for analysis: accepted, in the period or undated (held), once per document.
+
+        Returned as search results (provider IMPORT) so the reaction pipeline treats them like any post.
+        The second value counts what was left out by period (BACKGROUND, AFTER_PERIOD).
+        """
+
+        from app.search.schemas import SearchChannel, SearchProvider, SearchResult
+
+        b, i, d, v = research_import_batches, research_import_items, research_documents, research_document_versions
+        with self._engine.connect() as conn:
+            rows = conn.execute(select(i.c.document_id, i.c.period, i.c.collection_method, d.c.platform, d.c.external_key,
+                                       d.c.canonical_url, d.c.type, d.c.published_at_ms)
+                                .join(b, b.c.id == i.c.batch_id).join(d, d.c.id == i.c.document_id)
+                                .where(b.c.run_id == run_id, i.c.status == "ACCEPTED")
+                                .order_by(i.c.received_at_ms, i.c.item_key)).all()
+            texts = {}
+            for row in conn.execute(select(v.c.document_id, v.c.title, v.c.text).order_by(v.c.id)).all():
+                texts[row.document_id] = (row.title, row.text)  # latest version wins
+        out, skipped, seen = [], {}, set()
+        for row in rows:
+            if row.document_id in seen:
+                continue
+            seen.add(row.document_id)
+            if row.period not in ("IN_PERIOD", "UNKNOWN"):
+                key = f"import_{row.period.lower()}"
+                skipped[key] = skipped.get(key, 0) + 1
+                continue
+            title, text = texts.get(row.document_id, ("", ""))
+            channel = SearchChannel(row.type.removesuffix("_COMMENT"))
+            published = datetime.fromtimestamp(row.published_at_ms / 1000, tz=timezone.utc) if row.published_at_ms else None
+            out.append((row.document_id, SearchResult(
+                provider=SearchProvider.IMPORT, channel=channel, query=row.collection_method or "import", sort="import",
+                title=title or text[:60], snippet=text or title,
+                url=row.canonical_url or f"https://import.local/{row.platform}/{row.external_key}",
+                published_at=published, rank=0)))
+        return out, skipped
+
     def accepted_count(self, run_id: str, channel: str) -> int:
         """Accepted items whose document type is ``channel`` (e.g. CAFE) or its comments."""
 

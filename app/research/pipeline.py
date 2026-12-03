@@ -41,7 +41,9 @@ from app.research.collect import CollectionRepository, RawStore, SearchPageColle
 from app.research.clean import FILTER_VERSION, Cleaner, Decision
 from app.research.collect.collector import TRANSIENT, CommunityProvider
 from app.research.explore import ExploreConfig, measure, plan_next, supplement_channels
+from app.research.findings import FindingsRepository, fact_findings, reaction_findings, topic_findings
 from app.research.imports import ImportRepository
+from app.research.llm_audit import LLMCallRepository, RecordingLLM
 from app.research.corpus import build_corpus, save_corpus
 from app.research.review import new_session, save_session
 from app.schemas.research import IssueInput, QueryExpansionResult, SearchPurpose
@@ -65,6 +67,10 @@ from app.search.service import FACT_PLAN, OPINION_PLAN
 from app.search.synthesizer import synthesize_facts
 
 logger = logging.getLogger(__name__)
+
+# Bump when the task graph or a stage's payload/result shape changes: a run planned by another
+# version cannot be resumed by this code (its queued tasks have the old shape).
+PIPELINE_VERSION = 5  # P0-E: page collection, cleaning/exploration loop, imports, findings
 
 PLAN = "plan"
 COLLECT_PAGE = "collect_page"
@@ -98,6 +104,7 @@ def start_issue_run(
         "max_questions": max_questions,
         "with_community": with_community,
         "explore": ExploreConfig.from_dict(explore).to_dict(),
+        "pipeline_version": PIPELINE_VERSION,
     }
     run_id = repo.create_run(config)
     repo.enqueue(run_id, PLAN, ISSUE_SCOPE, {})
@@ -109,6 +116,12 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
     """Stage handlers. Each reads upstream results from the repository, never from memory."""
 
     collection = collection or CollectionRepository(repo.engine)
+    llm_calls = LLMCallRepository(repo.engine)
+    findings = FindingsRepository(repo.engine)
+
+    def llm(task: ClaimedTask) -> RecordingLLM:
+        """The Qwen service for one task; every call is logged with model, prompt hash, input hash and time."""
+        return RecordingLLM(qwen, llm_calls, run_id=task.run_id, task_id=task.id, stage=task.stage)
 
     def config(task: ClaimedTask) -> dict[str, Any]:
         return repo.run_config(task.run_id)
@@ -165,7 +178,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
 
     def plan_stage(task: ClaimedTask) -> TaskResult:
         cfg = config(task)
-        plan = _run(qwen.expand(IssueInput.model_validate(cfg["issue"])))
+        plan = _run(llm(task).expand(IssueInput.model_validate(cfg["issue"])))
         questions = plan.research_questions[:cfg["max_questions"]]
 
         fact_ids = [q.id for q in questions if fact_queries(plan, q.id)]
@@ -228,7 +241,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         for query in task.payload["queries"]:  # stored pages, in the order search_fact would have merged them
             for result in deduplicate(collection.discovered_results(query["query_ids"])):
                 hits.setdefault(result.result_id, result)
-        analysis = _run(analyze_results(qwen, issue, plan.decomposition, question, list(hits.values())))
+        analysis = _run(analyze_results(llm(task), issue, plan.decomposition, question, list(hits.values())))
         picked = [a.result for a in select_for_fetch(analysis)]
         docs = _run(fetch_documents(picked, question.id))
         logger.info("  %s: 검색어 %d개 → 결과 %d건 → 관련 %d건 → 본문 확보 %d건",
@@ -256,7 +269,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
                 doc = FetchedDocument.model_validate(raw)
                 fetched.setdefault(doc.result_id, doc)
         logger.info("  사실 종합: 질문 %d개, 관련 결과 %d건, 본문 문서 %d건", len(questions), len(relevant), len(fetched))
-        fact = _run(synthesize_facts(qwen, issue, questions, list(fetched.values())))
+        fact = _run(synthesize_facts(llm(task), issue, questions, list(fetched.values())))
         logger.info("  사실 종합 결과: 핵심 사실 %d개, 일정 %d개", len(fact.key_facts), len(fact.timeline))
         used = dict.fromkeys(i for f in [*fact.key_facts, *fact.timeline] for i in f.source_result_ids)
         fact_sources = {i: [relevant[i].title, relevant[i].original_url or relevant[i].url] for i in used if i in relevant}
@@ -375,7 +388,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         aliases = set(_region_aliases(issue.region))
         policy = [t for t in [*fact.organizations, *fact.locations] if t not in aliases]
         try:
-            life = _run(qwen.chat(LIFE_PROMPT, json.dumps({"issue": issue.issue, "region": issue.region},
+            life = _run(llm(task).chat(LIFE_PROMPT, json.dumps({"issue": issue.issue, "region": issue.region},
                                                           ensure_ascii=False), LifeTerms)).terms
         except Exception:  # noqa: BLE001 - widening is best effort; policy terms still apply
             logger.warning("  생활어 생성 실패: 정책 용어만 사용", exc_info=True)
@@ -387,7 +400,8 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         """Accepted and undated (held) posts in discovery order, plus exclusion reason counts."""
 
         _, docs = opinion_documents(task)
-        corpus = [d["result"] for d in docs if d["decision"] in (Decision.ACCEPTED.value, Decision.HELD.value)]
+        kept = [d for d in docs if d["decision"] in (Decision.ACCEPTED.value, Decision.HELD.value)]
+        corpus = [d["result"] for d in kept]
         excluded: dict[str, int] = {}
         for d in docs:
             if d["decision"] in (Decision.EXCLUDED.value, Decision.REVIEW.value):
@@ -414,12 +428,41 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         if dated is not None:
             corpus = [SearchResult.model_validate(r) for r in dated["corpus"]]
             search_log.append(dated["log"])
+        document_ids = collection.document_ids(corpus)
+        # imported posts and comments (browser, captures, YouTube) join the same analysis (spec §6)
+        imported, skipped = ImportRepository(repo.engine).analysis_documents(task.run_id)
+        present = {r.result_id for r in corpus}
+        added = 0
+        for document_id, result in imported:
+            if result.result_id not in present:
+                corpus.append(result)
+                present.add(result.result_id)
+                added += 1
+            document_ids[result.result_id] = document_id
+        excluded = {**excluded, **skipped}
+        if imported or skipped:
+            search_log.append({"round": "imports", "added": added, **skipped})
         queries = list(dict.fromkeys(q["text"] for q in collection.queries_of(
             collection.issue_id(task.run_id, issue.issue), SearchPurpose.OPINION_CORPUS.value)))
-        found = _run(find_reaction_candidates(qwen, issue, queries, corpus, excluded, list(plan.protected_terms)))
-        logger.info("  반응 후보: 코퍼스 %d건 → 관련 글 %d건, 반응 후보 %d건", len(corpus),
+        found = _run(find_reaction_candidates(llm(task), issue, queries, corpus, excluded, list(plan.protected_terms)))
+        logger.info("  반응 후보: 코퍼스 %d건(가져온 자료 %d건 포함) → 관련 글 %d건, 반응 후보 %d건", len(corpus), added,
                     len(found.discussion_posts), len(found.candidates))
-        return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log})
+
+        synth = _synth(repo, task)
+        fact = FactResearchResult.model_validate(synth["fact"])
+        fact_docs = collection.document_ids(SearchResult.model_validate(r) for r in synth["relevant"])
+        items = [*fact_findings(fact, fact_docs), *topic_findings(found.topics, document_ids),
+                 *reaction_findings(found.candidates, document_ids)]
+        issue_id = collection.issue_id(task.run_id, issue.issue)
+        saved: dict[str, int] = {}
+
+        def save_findings(conn) -> None:
+            saved.update(findings.save_on(conn, issue_id, items))
+            logger.info("  검수 대상 저장: 사실 %d·논점 %d·반응 %d건 (새 버전 %d, 변경 없음 %d, 인용 불일치 제외 %d)",
+                        sum(1 for f in items if f.kind == "fact"), len(found.topics), len(found.candidates),
+                        saved["new"], saved["unchanged"], saved["excluded"])
+
+        return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log}, writes=save_findings)
 
     def browser_supplement_stage(task: ClaimedTask) -> TaskResult:
         channel = task.payload["channel"]
@@ -624,7 +667,7 @@ def _drain(repo: TaskRepository, run_id: str) -> None:
 
     from app.orchestration.worker import Worker
 
-    cfg = repo.run_config(run_id)
+    cfg = _check_version(repo, run_id)
     log_path = configure_run_logging(Path(cfg["out_dir"]), run_id)
     logger.info("실행 %s 시작: %s / %s~%s / 로그 %s", run_id, cfg["issue"]["issue"], cfg["issue"]["start_date"],
                 cfg["issue"]["end_date"], log_path)
@@ -633,6 +676,15 @@ def _drain(repo: TaskRepository, run_id: str) -> None:
                     worker_id=f"{socket.gethostname()}:{os.getpid()}")
     worker.run_until_idle()
     _print_status(repo, run_id)
+
+
+def _check_version(repo: TaskRepository, run_id: str) -> dict[str, Any]:
+    cfg = repo.run_config(run_id)
+    if cfg.get("pipeline_version") != PIPELINE_VERSION:
+        raise SystemExit(
+            f"run {run_id} was planned by pipeline version {cfg.get('pipeline_version', '4 or earlier')}; this code is "
+            f"version {PIPELINE_VERSION} and cannot resume it. Start a new run with the same options instead.")
+    return cfg
 
 
 def _print_status(repo: TaskRepository, run_id: str) -> None:
@@ -677,9 +729,11 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"run {run_id} started (resume with: ./.venv/bin/python -m app.research.pipeline resume --run-id {run_id})")
         _drain(repo, run_id)
     elif args.command == "resume":
+        _check_version(repo, args.run_id)
         repo.resume_run(args.run_id)
         _drain(repo, args.run_id)
     elif args.command == "retry":
+        _check_version(repo, args.run_id)
         count = repo.requeue(args.run_id, [TaskStatus.FAILED_FINAL, TaskStatus.WAITING_USER])
         print(f"{count} task(s) queued again")
         _drain(repo, args.run_id)

@@ -23,7 +23,7 @@ from app.schemas.research import (
     SearchQuery,
 )
 from app.search.documents import FactResearchResult, FetchedDocument, FetchStatus, KeyFact, TimelineItem
-from app.search.opinion import DiscussionPost, OpinionCandidates
+from app.search.opinion import DiscussionPost, OpinionCandidates, ReactionPost
 from app.search.schemas import SearchChannel, SearchProvider, SearchResult, SourceType
 
 ISSUE = IssueInput(region="충청남도", start_date=date(2026, 10, 1), end_date=date(2026, 10, 31), issue="소나무재선충병")
@@ -109,8 +109,13 @@ def env(monkeypatch, tmp_path: Path):
 
     async def find_reaction_candidates(qwen, issue, queries, corpus, filtered_out, exclude):
         calls["reactions"] += 1
+        state["corpus"] = corpus
+        quote = "갈색으로 변한 소나무"
         return OpinionCandidates(issue=issue.issue, queries=queries, corpus_size=len(corpus), relevant_count=1,
-                                 filtered_out=filtered_out, exclude_keywords=exclude, candidates=[],
+                                 filtered_out=filtered_out, exclude_keywords=exclude,
+                                 candidates=[ReactionPost(result_id=post.result_id, channel="BLOG", title=post.title,
+                                                          reaction_evidence=quote, verification_reason="체감 표현",
+                                                          url=post.url, snippet=post.snippet)],
                                  discussion_posts=[DiscussionPost(result_id=post.result_id, channel="BLOG", title="글",
                                                                   url=post.url, snippet="s",
                                                                   content_type="NEWS_REPOST", published_at=AT)])
@@ -275,3 +280,37 @@ def test_supplement_request_completes_once_the_channel_was_imported(env) -> None
     env.worker(community=None).run_until_idle()
     status = {t["scope_key"]: t["status"] for t in env.repo.tasks(run_id) if t["stage"] == pipeline.BROWSER_SUPPLEMENT}
     assert status == {"CAFE": TaskStatus.COMPLETED.value, "BLOG": TaskStatus.WAITING_USER.value}
+
+
+def test_reactions_and_facts_are_stored_for_review_and_imports_join_the_corpus(env) -> None:
+    from app.research.collect import CollectionRepository
+    from app.research.findings import FindingsRepository
+    from app.research.imports import ImportRepository
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    collection = CollectionRepository(env.repo.engine)
+    with env.repo.engine.begin() as conn:
+        issue_id = collection.ensure_issue_on(conn, run_id, ISSUE.issue)
+    ImportRepository(env.repo.engine).import_batch(run_id, issue_id, "yt", [
+        {"platform": "youtube", "content_type": "video", "external_id": "v1", "title": "태안 재선충 현장",
+         "published_at": "2026-09-20T00:00:00+09:00", "captured_at": "2026-11-20T00:00:00+09:00",
+         "collection_method": "youtube_api"},
+        {"platform": "youtube", "content_type": "comment", "external_id": "c1", "parent_external_id": "v1",
+         "text": "몽산포 소나무가 다 붉게 죽었네요", "published_at": "2026-10-09T00:00:00+09:00",
+         "captured_at": "2026-11-20T00:00:00+09:00", "collection_method": "youtube_api"},
+    ], purpose="OPINION_CORPUS", start=ISSUE.start_date, end=ISSUE.end_date)
+
+    env.worker(community=None).run_until_idle()
+
+    channels = [r.channel.value for r in env.state["corpus"]]
+    assert channels == ["BLOG", "YOUTUBE"]  # the September video is background; its October comment joins
+    findings = FindingsRepository(env.repo.engine)
+    reactions = findings.current(issue_id, "reaction")
+    assert [(r["status"], r["version"]) for r in reactions] == [("PENDING", 1)]
+    assert reactions[0]["evidence"][0]["quote_verified"] == 1
+    facts = findings.current(issue_id, "fact")
+    assert {f["payload"]["type"] for f in facts} == {"key_fact", "timeline"}
+    assert all(f["evidence"][0]["document_id"] for f in facts)
+    corpus = load_corpus(env.out / "corpus_pine.json")
+    assert corpus.search_log[-1] == {"round": "imports", "added": 1, "import_background": 1}

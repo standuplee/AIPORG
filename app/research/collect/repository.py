@@ -109,6 +109,18 @@ class CollectionRepository:
             ).on_conflict_do_nothing(index_elements=["query_id", "document_id", "method"]))
         return new_docs
 
+    def document_ids(self, results: Iterable[SearchResult]) -> dict[str, Optional[str]]:
+        """result_id → stored document id (None when the result was never stored)."""
+
+        out: dict[str, Optional[str]] = {}
+        with self._engine.connect() as conn:
+            for r in results:
+                platform, key = document_key(r)
+                out[r.result_id] = conn.execute(select(research_documents.c.id).where(
+                    research_documents.c.platform == platform,
+                    research_documents.c.external_key == key)).scalar_one_or_none()
+        return out
+
     def page(self, query_id: str, cursor_key: str) -> Optional[dict[str, Any]]:
         with self._engine.connect() as conn:
             row = conn.execute(select(research_search_pages).where(

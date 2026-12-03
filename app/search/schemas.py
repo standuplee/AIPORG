@@ -12,6 +12,7 @@ from app.schemas.common import SchemaBase
 class SearchProvider(str, Enum):
     NAVER = "NAVER"
     DAUM = "DAUM"
+    IMPORT = "IMPORT"  # browser/capture/API batches (app/research/imports.py), not a search engine
 
 
 class SearchChannel(str, Enum):
@@ -20,6 +21,10 @@ class SearchChannel(str, Enum):
     BLOG = "BLOG"
     CAFE = "CAFE"
     COMMUNITY = "COMMUNITY"  # a post found through web search on a 2.0 community site
+    # imported only (spec §6): videos/comments, posts and replies, captures
+    YOUTUBE = "YOUTUBE"
+    X = "X"
+    INSTAGRAM = "INSTAGRAM"
 
 
 class SearchResult(SchemaBase):
