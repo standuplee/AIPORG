@@ -41,6 +41,7 @@ from app.research.collect import CollectionRepository, RawStore, SearchPageColle
 from app.research.clean import FILTER_VERSION, Cleaner, Decision
 from app.research.collect.collector import TRANSIENT, CommunityProvider
 from app.research.explore import ExploreConfig, measure, plan_next, supplement_channels
+from app.research.imports import ImportRepository
 from app.research.corpus import build_corpus, save_corpus
 from app.research.review import new_session, save_session
 from app.schemas.research import IssueInput, QueryExpansionResult, SearchPurpose
@@ -421,8 +422,13 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log})
 
     def browser_supplement_stage(task: ClaimedTask) -> TaskResult:
-        raise WaitForUser(f"{task.payload['channel']}: {task.payload['reason']} — "
-                          "Chrome 확장·수동 수집 자료를 import해 보완 필요")
+        channel = task.payload["channel"]
+        imported = ImportRepository(repo.engine).accepted_count(task.run_id, channel)
+        if not imported:
+            raise WaitForUser(f"{channel}: {task.payload['reason']} — Chrome 확장·수동 수집 자료를 "
+                              f"`./.venv/bin/python -m app.research.imports batch --run-id {task.run_id} --file …`로 넣은 뒤 retry")
+        logger.info("  %s 보완 자료 %d건 확인", channel, imported)
+        return TaskResult({"channel": channel, "imported": imported})
 
     def save_outputs_stage(task: ClaimedTask) -> TaskResult:
         issue = issue_of(task)
@@ -668,7 +674,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         issue = IssueInput(region=args.region, start_date=args.start, end_date=args.end, issue=args.issue)
         run_id = start_issue_run(repo, issue, args.name, args.out, max_questions=args.max_questions,
                                  with_community=not args.no_community)
-        print(f"run {run_id} started (resume with: python -m app.research.pipeline resume --run-id {run_id})")
+        print(f"run {run_id} started (resume with: ./.venv/bin/python -m app.research.pipeline resume --run-id {run_id})")
         _drain(repo, run_id)
     elif args.command == "resume":
         repo.resume_run(args.run_id)

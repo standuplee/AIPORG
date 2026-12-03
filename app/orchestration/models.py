@@ -151,6 +151,7 @@ research_documents = Table(
     Column("published_at_ms", BigInteger),
     Column("collected_at_ms", BigInteger, nullable=False),
     Column("content_hash", String(64), nullable=False),
+    Column("parent_id", String(32)),  # a comment's video/post (P0-D)
     UniqueConstraint("platform", "external_key", name="uq_research_documents_key"),
 )
 
@@ -164,6 +165,7 @@ research_document_versions = Table(
     Column("text", Text, nullable=False),
     Column("raw_ref", String(256)),
     Column("created_at_ms", BigInteger, nullable=False),
+    Column("meta_json", Text),  # engagement, comment_total vs collected comments (P0-D)
     UniqueConstraint("document_id", "content_hash", name="uq_research_document_versions_hash"),
 )
 
@@ -198,4 +200,44 @@ research_issue_documents = Table(
     Column("signals_json", Text, nullable=False),
     Column("decided_at_ms", BigInteger, nullable=False),
     UniqueConstraint("issue_id", "document_id", "purpose", "filter_version", name="uq_research_issue_documents"),
+)
+
+
+# -------------------------------------------------------------- P0-D import
+research_assets = Table(
+    "research_assets",
+    orchestration_metadata,
+    Column("id", String(64), primary_key=True),  # sha256 of the file
+    Column("path", String(512), nullable=False),
+    Column("mime", String(64)),
+    Column("size", Integer, nullable=False),
+    Column("original_name", String(512)),
+    Column("created_at_ms", BigInteger, nullable=False),
+)
+
+research_import_batches = Table(
+    "research_import_batches",
+    orchestration_metadata,
+    Column("id", String(128), primary_key=True),
+    Column("run_id", String(32), ForeignKey("research_runs.id", ondelete="CASCADE"), nullable=False),
+    Column("issue_id", String(32), ForeignKey("research_issues.id", ondelete="CASCADE"), nullable=False),
+    Column("purpose", String(32), nullable=False),
+    Column("source", String(128)),
+    Column("received_at_ms", BigInteger, nullable=False),
+)
+
+research_import_items = Table(
+    "research_import_items",
+    orchestration_metadata,
+    Column("batch_id", String(128), ForeignKey("research_import_batches.id", ondelete="CASCADE"), primary_key=True),
+    Column("item_key", String(256), primary_key=True),
+    Column("status", String(16), nullable=False),  # ACCEPTED | REJECTED
+    Column("reason", Text),
+    Column("document_id", String(32), ForeignKey("research_documents.id", ondelete="SET NULL")),
+    Column("platform", String(32)),
+    Column("content_type", String(32)),
+    Column("collection_method", String(64)),
+    Column("period", String(16)),  # IN_PERIOD | BACKGROUND | AFTER_PERIOD | UNKNOWN
+    Column("identity_uncertain", Integer, nullable=False, server_default="0"),
+    Column("received_at_ms", BigInteger, nullable=False),
 )

@@ -22,6 +22,7 @@ from app.orchestration.models import (
     research_discoveries,
     research_document_versions,
     research_documents,
+    research_import_items,
     research_issue_documents,
     research_issues,
     research_queries,
@@ -143,7 +144,14 @@ class CollectionRepository:
             rows = conn.execute(select(
                 research_discoveries.c.query_id, research_discoveries.c.method, research_discoveries.c.cursor_key,
             ).where(research_discoveries.c.document_id == document_id)).mappings().all()
-        return [dict(r) for r in rows]
+            imported = conn.execute(select(
+                research_import_items.c.batch_id, research_import_items.c.item_key,
+                research_import_items.c.collection_method,
+            ).where(research_import_items.c.document_id == document_id)).mappings().all()
+        paths = [dict(r) for r in rows]
+        paths += [{"query_id": None, "method": r["collection_method"], "cursor_key": None,
+                   "batch_id": r["batch_id"], "item_key": r["item_key"]} for r in imported]
+        return paths
 
     def counts(self) -> dict[str, int]:
         tables = {"documents": research_documents, "versions": research_document_versions,

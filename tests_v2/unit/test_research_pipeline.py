@@ -254,3 +254,24 @@ def test_short_channels_get_follow_up_rounds_then_a_supplement_request(env) -> N
     assert set(waiting) == {"BLOG", "CAFE"}
     assert "목표 5건 미달" in waiting["BLOG"]
     assert (env.out / "corpus_pine.json").exists()  # the report is not blocked by the requests
+
+
+def test_supplement_request_completes_once_the_channel_was_imported(env) -> None:
+    from app.research.collect import CollectionRepository
+    from app.research.imports import ImportRepository
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+    issue_id = CollectionRepository(env.repo.engine).issue_id(run_id, ISSUE.issue)
+    ImportRepository(env.repo.engine).import_batch(
+        run_id, issue_id, "cafe-capture", [{
+            "platform": "cafe", "content_type": "post", "url": "https://cafe.naver.com/taean/7",
+            "text": "재선충 모두베기 신청 안내", "captured_at": "2026-11-20T10:00:00+09:00",
+            "collection_method": "manual"}],
+        purpose="OPINION_CORPUS", start=ISSUE.start_date, end=ISSUE.end_date)
+
+    env.repo.requeue(run_id, [TaskStatus.WAITING_USER])
+    env.worker(community=None).run_until_idle()
+    status = {t["scope_key"]: t["status"] for t in env.repo.tasks(run_id) if t["stage"] == pipeline.BROWSER_SUPPLEMENT}
+    assert status == {"CAFE": TaskStatus.COMPLETED.value, "BLOG": TaskStatus.WAITING_USER.value}
