@@ -42,6 +42,7 @@ from app.research.clean import FILTER_VERSION, Cleaner, Decision
 from app.research.collect.collector import TRANSIENT, CommunityProvider
 from app.research.explore import ExploreConfig, measure, plan_next, supplement_channels
 from app.research.findings import FindingsRepository, fact_findings, reaction_findings, topic_findings
+from app.research.labels import label_reactions
 from app.research.imports import ImportRepository
 from app.research.llm_audit import LLMCallRepository, RecordingLLM
 from app.research.corpus import build_corpus, save_corpus
@@ -66,7 +67,7 @@ from app.search.schemas import SearchChannel, SearchResult
 from app.search.service import FACT_PLAN, OPINION_PLAN
 from app.search.synthesizer import synthesize_facts
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.research.pipeline")  # not __name__: under `python -m` it is "__main__"
 
 # Bump when the task graph or a stage's payload/result shape changes: a run planned by another
 # version cannot be resumed by this code (its queued tasks have the old shape).
@@ -451,8 +452,12 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         synth = _synth(repo, task)
         fact = FactResearchResult.model_validate(synth["fact"])
         fact_docs = collection.document_ids(SearchResult.model_validate(r) for r in synth["relevant"])
-        items = [*fact_findings(fact, fact_docs), *topic_findings(found.topics, document_ids),
-                 *reaction_findings(found.candidates, document_ids)]
+        # who is speaking and how (public vs stakeholder, sentiment) — metrics read these labels
+        labels = _run(label_reactions(llm(task), issue, found.candidates))
+        logger.info("  반응 라벨: %d/%d건", len(labels), len(found.candidates))
+        items = [*fact_findings(fact, fact_docs, issue.start_date, issue.end_date),
+                 *topic_findings(found.topics, document_ids),
+                 *reaction_findings(found.candidates, document_ids, labels)]
         issue_id = collection.issue_id(task.run_id, issue.issue)
         saved: dict[str, int] = {}
 

@@ -120,7 +120,15 @@ def env(monkeypatch, tmp_path: Path):
                                                                   url=post.url, snippet="s",
                                                                   content_type="NEWS_REPOST", published_at=AT)])
 
+    async def label_reactions(qwen, issue, candidates):
+        from app.research.labels import ReactionLabel, finalize
+
+        return {c.result_id: finalize(ReactionLabel(result_id=c.result_id, author_type="public", target="소나무 고사",
+                                                    type="experience", stance="experience", sentiment="negative",
+                                                    reason="갈색으로 변함"), c.channel) for c in candidates}
+
     for name, fn in {
+        "label_reactions": label_reactions,
         "analyze_results": analyze_results,
         "select_for_fetch": lambda analysis: [SimpleNamespace(result=r) for r in analysis.results],
         "fetch_documents": fetch_documents,
@@ -314,3 +322,48 @@ def test_reactions_and_facts_are_stored_for_review_and_imports_join_the_corpus(e
     assert all(f["evidence"][0]["document_id"] for f in facts)
     corpus = load_corpus(env.out / "corpus_pine.json")
     assert corpus.search_log[-1] == {"round": "imports", "added": 1, "import_background": 1}
+
+
+def test_metrics_count_valid_documents_by_channel_and_only_reviewed_reactions(env) -> None:  # spec §10, T18
+    from app.research.collect import CollectionRepository
+    from app.research.findings import FindingsRepository
+    from app.research.imports import ImportRepository
+    from app.research.metrics import MetricsService
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    collection = CollectionRepository(env.repo.engine)
+    with env.repo.engine.begin() as conn:
+        issue_id = collection.ensure_issue_on(conn, run_id, ISSUE.issue)
+    ImportRepository(env.repo.engine).import_batch(run_id, issue_id, "yt", [
+        {"platform": "youtube", "content_type": "video", "external_id": "v1", "title": "태안 재선충 현장",
+         "published_at": "2026-10-20T00:00:00+09:00", "captured_at": "2026-11-20T00:00:00+09:00",
+         "collection_method": "youtube_api"},
+        {"platform": "youtube", "content_type": "comment", "external_id": "c1", "parent_external_id": "v1",
+         "text": "몽산포 소나무가 다 붉게 죽었네요", "published_at": "2026-10-21T00:00:00+09:00",
+         "captured_at": "2026-11-20T00:00:00+09:00", "collection_method": "youtube_api"},
+    ], purpose="OPINION_CORPUS", start=ISSUE.start_date, end=ISSUE.end_date)
+    env.worker(community=None).run_until_idle()
+
+    findings = FindingsRepository(env.repo.engine)
+    reaction = findings.current(issue_id, "reaction")[0]
+    assert reaction["payload"]["label"]["public"] is True
+    facts = findings.current(issue_id, "fact")
+    assert {f["payload"]["period"] for f in facts} == {"UNKNOWN"}  # "10월" has no year: not guessed
+
+    service = MetricsService(env.repo.engine)
+    draft = service.compute(run_id, provisional=True)
+    by = {c["channel"]: c for c in draft["channels"]}
+    assert by["BLOG"]["posts"] == 1 and by["YOUTUBE"]["posts"] == 1 and by["YOUTUBE"]["comments"] == 1
+    assert by["NEWS"]["posts"] == 1  # the one fact-search article, published in the period
+    assert by["CAFE"]["posts"] == 0 and by["CAFE"]["share"] == 0.0  # searched, nothing valid: a real zero
+    assert draft["total_posts"] == 3 and sum(c["share"] for c in draft["channels"]) == pytest.approx(100, abs=0.2)  # rounded to 0.1
+    assert [w["posts"] for w in draft["weekly"]] == [2, 0, 1, 0, 0]  # 7 Oct blog+news, 20 Oct video
+    assert draft["browser_contribution"] == 2
+    assert draft["sentiment"]["public"]["n"] == 1 and draft["sentiment"]["public"]["judgement"] == "방향 판단 어려움"
+
+    final = service.compute(run_id, provisional=False)
+    assert final["sentiment"]["reactions"] == 0 and final["sentiment"]["public"]["judgement"] == "분석 불가"
+    findings.review("reaction", reaction["id"], reaction["version"], "approve")
+    assert service.compute(run_id, provisional=False)["sentiment"]["public"]["n"] == 1
+    assert service.latest(run_id, provisional=False)["sentiment"]["public"]["n"] == 1

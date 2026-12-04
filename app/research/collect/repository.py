@@ -182,7 +182,9 @@ class CollectionRepository:
         q, d, p = research_queries, research_discoveries, research_search_pages
         with self._engine.connect() as conn:
             rows = conn.execute(
-                select(d.c.id, d.c.document_id, d.c.item_json, p.c.round, research_documents.c.type)
+                # channel of the opinion engine that found it, not the document's first-seen type
+                # (a news page first stored by the fact search would otherwise count as a WEB channel)
+                select(d.c.id, d.c.document_id, d.c.item_json, p.c.round, q.c.channel)
                 .join(q, q.c.id == d.c.query_id)
                 .join(p, (p.c.query_id == d.c.query_id) & (p.c.cursor_key == d.c.cursor_key))
                 .join(research_documents, research_documents.c.id == d.c.document_id)
@@ -201,7 +203,7 @@ class CollectionRepository:
                 continue
             decision = decided.get(row.document_id)
             out[row.document_id] = {
-                "document_id": row.document_id, "round": row.round, "channel": row.type,
+                "document_id": row.document_id, "round": row.round, "channel": row.channel,
                 "result": SearchResult.model_validate(json.loads(row.item_json)),
                 "decision": decision.decision if decision else None,
                 "reason": decision.reason if decision else None,

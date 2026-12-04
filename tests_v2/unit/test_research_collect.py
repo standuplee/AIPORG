@@ -141,3 +141,20 @@ def test_failed_page_is_recorded_without_documents(tmp_path: Path) -> None:
     page = collection.page(q1, "1")
     assert page["status"] == "ACCESS_REQUIRED" and page["error"] == "HTTP 403" and page["item_count"] == 0
     assert collection.counts()["documents"] == 0
+
+
+def test_opinion_documents_take_the_channel_of_the_query_that_found_them(tmp_path: Path) -> None:
+    engine, collection, q1, _ = _setup(tmp_path)  # q1 is a FACT_RESEARCH naver/news query
+    run_id = TaskRepository(engine).create_run({})  # its own transaction, not nested in the one below
+    with engine.begin() as conn:
+        issue_id = collection.ensure_issue_on(conn, run_id, "x")
+        fact_q = collection.ensure_query_on(conn, issue_id, purpose="FACT_RESEARCH", provider="naver", channel="WEB",
+                                            sort="accuracy", text="재선충")
+        opinion_q = collection.ensure_query_on(conn, issue_id, purpose="OPINION_CORPUS", provider="daum",
+                                               channel="BLOG", sort="accuracy", text="재선충")
+        collection.save_page_on(conn, fact_q, "1", status=CollectStatus.SUCCESS, items=[_hit(1)], raw_ref=None,
+                                next_cursor=None)
+        collection.save_page_on(conn, opinion_q, "1", status=CollectStatus.SUCCESS, items=[_hit(1)], raw_ref=None,
+                                next_cursor=None)
+    docs = collection.issue_documents(issue_id, "OPINION_CORPUS", "clean-v1")
+    assert [d["channel"] for d in docs] == ["BLOG"]  # not WEB/NEWS from the fact search that stored it first

@@ -313,3 +313,19 @@ research_llm_calls = Table(
     Column("error", Text),
     Column("at_ms", BigInteger, nullable=False),
 )
+
+
+# P0-F: computed monthly metrics (spec §10); recomputed after reviews or imports, never edited
+research_metrics = Table(
+    "research_metrics",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(32), nullable=False),
+    Column("scope_key", String(256), nullable=False),
+    Column("metric_version", String(32), nullable=False),
+    Column("provisional", Integer, nullable=False),
+    Column("input_hash", String(64), nullable=False),
+    Column("payload_json", Text, nullable=False),
+    Column("created_at_ms", BigInteger, nullable=False),
+    Index("ix_research_metrics_run", "run_id", "provisional", "id"),
+)

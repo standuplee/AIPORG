@@ -163,12 +163,19 @@ class FindingsRepository:
 
 
 # ---------------------------------------------------------- builders
-def reaction_findings(candidates, documents: dict[str, Optional[str]]) -> list[Finding]:
-    """``OpinionCandidates.candidates`` → findings; ``documents`` maps result_id → document id."""
+def reaction_findings(candidates, documents: dict[str, Optional[str]],
+                      labels: Optional[dict[str, dict]] = None) -> list[Finding]:
+    """``OpinionCandidates.candidates`` → findings; ``documents`` maps result_id → document id.
 
+    ``labels`` (app/research/labels.py) adds who is speaking and the sentiment; an unlabeled
+    reaction keeps ``label: null`` and is counted as unlabeled, not guessed.
+    """
+
+    labels = labels or {}
     return [Finding("reaction", f"reaction:{c.result_id}", {
         "result_id": c.result_id, "channel": c.channel, "title": c.title, "url": c.url, "quote": c.reaction_evidence,
         "verification_reason": c.verification_reason, "relevance_reason": c.relevance_reason,
+        "label": labels.get(c.result_id),
     }, [Evidence(documents.get(c.result_id), c.result_id, c.reaction_evidence, c.url)]) for c in candidates]
 
 
@@ -178,13 +185,50 @@ def topic_findings(topics, documents: dict[str, Optional[str]]) -> list[Finding]
     }, [Evidence(documents.get(i), i) for i in t.source_result_ids]) for t in topics]
 
 
-def fact_findings(fact, documents: dict[str, Optional[str]]) -> list[Finding]:
-    out = [Finding("fact", f"kf:{norm_key(f.fact)}", {"type": "key_fact", "fact": f.fact,
+_FULL_DATE = re.compile(r"(\d{4})[-.년/\s]+(\d{1,2})(?:[-.월/\s]+(\d{1,2}))?")
+
+
+def period_of_text(value: Optional[str], start, end) -> str:
+    """IN_PERIOD / BACKGROUND / AFTER_PERIOD for a date written in a source ("2025-10-21", "2026년 8월"),
+    UNKNOWN when no year and month can be read (a bare "8월" is not guessed)."""
+
+    from datetime import date as _date
+
+    found = _FULL_DATE.search(value or "")
+    if not found:
+        return "UNKNOWN"
+    year, month = int(found.group(1)), int(found.group(2))
+    if not 1 <= month <= 12:
+        return "UNKNOWN"
+    day = int(found.group(3)) if found.group(3) else None
+    if day is None:  # month precision: compare months
+        key, lo, hi = (year, month), (start.year, start.month), (end.year, end.month)
+    else:
+        try:
+            key, lo, hi = _date(year, month, day), start, end
+        except ValueError:
+            return "UNKNOWN"
+    if key < lo:
+        return "BACKGROUND"
+    if key > hi:
+        return "AFTER_PERIOD"
+    return "IN_PERIOD"
+
+
+def fact_findings(fact, documents: dict[str, Optional[str]], start=None, end=None) -> list[Finding]:
+    """Key facts and timeline items. With a period, each dated item says whether it happened inside it;
+    events before the period are BACKGROUND (spec §4) and are not presented as this month's facts."""
+
+    def period(text: Optional[str]) -> Optional[str]:
+        return period_of_text(text, start, end) if start and end else None
+
+    out = [Finding("fact", f"kf:{norm_key(f.fact)}", {"type": "key_fact", "fact": f.fact, "period": period(f.fact),
                                                       "source_result_ids": list(f.source_result_ids)},
                    [Evidence(documents.get(i), i) for i in f.source_result_ids]) for f in fact.key_facts]
-    out += [Finding("fact", f"tl:{norm_key(t.date + ' ' + t.event)}", {"type": "timeline", "date": t.date, "event": t.event,
-                                                                    "source_result_ids": list(t.source_result_ids)},
-                    [Evidence(documents.get(i), i) for i in t.source_result_ids]) for t in fact.timeline]
+    out += [Finding("fact", f"tl:{norm_key((t.date or '') + ' ' + t.event)}", {
+        "type": "timeline", "date": t.date, "event": t.event, "period": period(t.date or t.event),
+        "source_result_ids": list(t.source_result_ids)},
+        [Evidence(documents.get(i), i) for i in t.source_result_ids]) for t in fact.timeline]
     return out
 
 
