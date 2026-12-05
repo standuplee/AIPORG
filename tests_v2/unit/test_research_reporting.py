@@ -1,0 +1,179 @@
+"""Report generation (spec §16): numbers and sources checked (T19), document text escaped (T20)."""
+
+import asyncio
+import json
+
+from app.research.metrics import sentiment_summary
+from app.research.reporting import (
+    ChannelActions,
+    IssueContext,
+    KeywordLabels,
+    PolicyTasks,
+    SectionDraft,
+    SentimentCauses,
+    Source,
+    ThemeAssignments,
+    ThemeProposals,
+    build_report,
+    numbers_in,
+    render_html,
+    render_markdown,
+    verify_text,
+)
+
+
+def test_numbers_and_citations_must_come_from_the_input() -> None:
+    allowed = numbers_in('{"posts": 67, "share": 57.8, "date": "2026-10-05", "text": "13만9922그루"}')
+    assert verify_text("뉴스 67건(57.8%)이 10월 5일에 집중됨 [S1]", allowed, ["S1"]) == []
+    assert verify_text("피해목 13만9922그루로 나타남", allowed, []) == []
+    problems = verify_text("뉴스가 70건으로 58%를 차지함 [S9]", allowed, ["S1"])
+    assert problems == ["입력에 없는 숫자: 58, 70", "없는 출처 id: S9"]
+
+
+def test_style_and_repeated_citations() -> None:
+    from app.research.reporting import collapse_citations
+
+    assert verify_text("피해가 확산됐다. 작년보다 많음 [S1]", set(), ["S1"]) == ["문체: '~다/~요'로 끝난 문장 1개 ('~함/~임/~나타남'으로)"]
+    assert collapse_citations("가 나타남 [S3]. 나 나타남 [S3]. 다 [S1]\n\n라 [S3]") == "가 나타남 [S3]. 나 나타남. 다 [S1]\n\n라 [S3]"
+
+
+def test_fact_ids_used_as_citations_become_their_sources() -> None:
+    from app.research.reporting import resolve_aliases
+
+    text = resolve_aliases("협약을 체결함[Fact1]. 예찰 실시 [F2]", {"F1": ["S2", "S3"], "F2": ["S1"]})
+    assert text == "협약을 체결함[S2] [S3]. 예찰 실시 [S1]"
+    assert verify_text("근거 [Fact9]", set(), ["S1"])[0] == "출처가 아닌 표기: [Fact9]"
+
+
+def _metrics(provisional=False):
+    public = [{"sentiment": "negative"}] * 7 + [{"sentiment": "neutral"}] * 3
+    return {"provisional": provisional, "period": ["2026-10-01", "2026-10-31"], "total_posts": 3, "total_comments": 2,
+            "channels": [{"channel": "NEWS", "status": "COMPLETE", "posts": 2, "comments": 0, "held_undated": 0, "share": 66.7},
+                         {"channel": "YOUTUBE", "status": "IMPORTED", "posts": 1, "comments": 2, "held_undated": 0, "share": 33.3},
+                         {"channel": "COMMUNITY", "status": "ACCESS_BLOCKED", "posts": 0, "comments": 0, "held_undated": 0,
+                          "share": 0.0}],
+            "weekly": [{"week": "1~7일", "posts": 2}, {"week": "8~14일", "posts": 1}],
+            "keywords": [{"rank": 1, "keyword": "방제", "doc_count": 3}, {"rank": 2, "keyword": "문제", "doc_count": 2},
+                         {"rank": 3, "keyword": "태안", "doc_count": 1}],
+            "topics": [{"topic": "방제 실효성", "documents": 2, "stars": 5}],
+            "sentiment": {"public": sentiment_summary(public), "stakeholder": sentiment_summary([{"sentiment": "neutral"}]),
+                          "unknown_author": sentiment_summary([]), "reactions": 11, "unlabeled": 0, "by_author": {}},
+            "limits": ["COMMUNITY: ACCESS_BLOCKED (0건이 아니라 미수집)"]}
+
+
+def _context(provisional=False):
+    public = [{"id": f"R{i}", "quote": f"산이 다 갈색으로 변했어요 {i}", "channel": "YOUTUBE", "status": "PENDING",
+               "label": {"author_type": "public", "public": True, "sentiment": "negative", "target": "소나무 피해",
+                         "type": "experience"}, "source_ids": ["S2"]} for i in range(1, 11)]
+    official = {"id": "R11", "quote": "<script>alert(1)</script> 방제에 총력", "channel": "NEWS", "status": "PENDING",
+                "label": {"author_type": "official", "public": False, "sentiment": "neutral", "target": "방제"},
+                "source_ids": ["S1"]}
+    return IssueContext(
+        run_id="run1", issue={"issue": "소나무재선충병", "region": "충청남도"}, metrics=_metrics(provisional),
+        summary="충남 서해안 재선충 피해 확산",
+        facts=[{"id": "F1", "type": "timeline", "date": "2026-10-05", "text": "산업화 방제 협약", "period": "IN_PERIOD",
+                "source_ids": ["S1"], "status": "APPROVED"},
+               {"id": "F2", "type": "timeline", "date": "2025-09-29", "text": "수종 전환 결정", "period": "BACKGROUND",
+                "source_ids": ["S1"], "status": "APPROVED"}],
+        topics=[{"id": "T1", "topic": "방제 실효성", "summary": "s", "documents": 2, "stars": 5, "source_ids": ["S1"]}],
+        reactions=[*public, official],
+        sources={"S1": Source("S1", "협약 체결", "https://news.example.com/1", "news.example.com", "10.05", "NEWS"),
+                 "S2": Source("S2", "재선충 영상", "https://youtube.com/watch?v=1", "youtube.com", "10.07", "YOUTUBE")})
+
+
+class FakeLLM:
+    def __init__(self, bad_sections=0, fail_on=None):
+        self.bad_sections, self.fail_on = bad_sections, fail_on
+        self.calls = []
+
+    async def chat(self, system, user, schema, **kw):
+        assert kw.get("num_predict")  # every report answer has a length cap
+        data = json.loads(user)
+        if self.fail_on == schema.__name__:
+            self.fail_on = None
+            raise TimeoutError("read timed out")
+        self.calls.append(schema.__name__)
+        if schema is ThemeProposals:
+            return ThemeProposals(themes=[{"id": "H1", "name": "피해 체감", "description": "산이 변한 모습을 말함"}])
+        if schema is ThemeAssignments:
+            return ThemeAssignments(assignments=[{"reaction_id": r["id"], "theme_id": "H1"} for r in data["reactions"]])
+        if schema is KeywordLabels:
+            return KeywordLabels(keywords=[{"keyword": k, "category": "환경/산림", "generic": k == "문제"}
+                                           for k in data["keywords"]])
+        if schema is SectionDraft:
+            if self.bad_sections:
+                self.bad_sections -= 1
+                return SectionDraft(text="피해목 4321그루로 나타남 [S99]", claim_source_ids=["S99"])
+            return SectionDraft(text="재선충 피해 체감이 확산됨 [S1].\n\n대응 요구가 나타남.", claim_source_ids=["S1"])
+        if schema is SentimentCauses:
+            return SentimentCauses(positive=[], negative=[{"title": "피해 확산 체감", "detail": "갈색 산 목격담이 이어짐",
+                                                           "reaction_ids": ["R1", "R2"]}])
+        if schema is PolicyTasks:
+            return PolicyTasks(tasks=[{"task": "방제 실효성 확보", "content": "산업화 방제 정착", "status": "협약 체결",
+                                       "fact_ids": ["run1:F1"], "topic_ids": ["run1:T1"]},
+                                      {"task": "근거 없는 과제", "content": "c", "status": "완료", "fact_ids": ["x"],
+                                       "topic_ids": []}])
+        if schema is ChannelActions:
+            return ChannelActions(actions=[{"channel": "YOUTUBE", "observed_need": "피해 현장 설명", "proposed_action": "현장 FAQ",
+                                            "content_format": "영상", "finding_ids": ["run1:R1"], "limitations": "댓글 표본"}])
+        raise AssertionError(schema)
+
+
+def test_report_tables_come_from_metrics_and_findings() -> None:
+    llm = FakeLLM()
+    report = asyncio.run(build_report(llm, [_context()], title="2026년 10월 온라인 여론"))
+    md = render_markdown(report)
+    assert report.status == "FINAL" and not report.problems
+    assert "| 뉴스·언론 | 수집 완료 | 2 | 66.7% | 0 | 0 |" in md
+    assert "| 커뮤니티 | 접근 불가 | 0 | 0.0% | 0 | 0 |" in md  # not collected ≠ nothing said
+    assert "[맥락] 수종 전환 결정" in md  # background fact marked
+    assert "| 피해 체감 | 10 | 부정 10 |" in md  # theme counts are counted by code
+    assert "| 시민 | 10 | 0.0% | 30.0% | 70.0% | 0.0% |" in md
+    assert "문제" not in [line.split(" | ")[1] for line in md.splitlines() if line.startswith("| 2 | ")]
+    assert "| 근거 없는 과제 | c | 확인 필요 |" in md  # a status with no linked fact is not reported
+    assert "| 방제 실효성 확보 | 산업화 방제 정착 | 2026-10-05 산업화 방제 협약 | ★★★★★ |" in md  # quoted from the fact
+    assert "이해관계자 입장 (여론 집계 제외)" in md
+    assert "[S1] news.example.com 10.05 — 협약 체결" in md
+    assert "**피해 체감** – 산이 변한 모습을 말함 (부정 반응 10건" in md  # causes come from counted themes
+
+
+def test_unverifiable_numbers_or_sources_keep_the_report_a_draft() -> None:
+    report = asyncio.run(build_report(FakeLLM(bad_sections=2), [_context()], title="t"))
+    assert report.status == "DRAFT"
+    assert report.problems and "4321" in report.problems[0] and "S99" in report.problems[0]
+    assert "확정 전 수정 필요" in render_markdown(report)
+
+    once = asyncio.run(build_report(FakeLLM(bad_sections=1), [_context()], title="t"))
+    assert once.status == "FINAL" and not once.problems  # fixed on the re-ask
+
+
+def test_provisional_metrics_make_a_draft_and_html_escapes_documents() -> None:
+    report = asyncio.run(build_report(FakeLLM(), [_context(provisional=True)], title="<b>t</b>"))
+    assert report.status == "DRAFT"
+    page = render_html(report)
+    assert "<script>" not in page and "&lt;script&gt;" in page
+    assert "<title>&lt;b&gt;t&lt;/b&gt;</title>" in page
+
+
+class DictCache:
+    def __init__(self):
+        self.data = {}
+
+    def cache_get(self, key):
+        return self.data.get(key)
+
+    def cache_put(self, key, *, output, **kw):
+        self.data[key] = output
+
+
+def test_a_timeout_marks_one_part_and_a_rerun_reuses_cached_answers() -> None:
+    cache = DictCache()
+    first = FakeLLM(fail_on="SectionDraft")
+    report = asyncio.run(build_report(first, [_context()], title="t", cache=cache))
+    assert report.status == "DRAFT" and report.problems == ["핵심 요약: 생성 실패 (TimeoutError)"]
+    assert "정책 과제" in render_markdown(report)  # the rest of the report is still written
+
+    again = FakeLLM()
+    rerun = asyncio.run(build_report(again, [_context()], title="t", cache=cache))
+    assert rerun.status == "FINAL"
+    assert again.calls == ["SectionDraft"]  # only the part that failed is asked again

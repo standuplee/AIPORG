@@ -36,3 +36,34 @@ def test_feed_items_become_news_results_without_the_press_suffix() -> None:
 def test_only_google_article_links_are_decoded() -> None:
     assert decode_article_url("https://example.com/rss/articles/abc") is None
     assert decode_article_url("https://news.google.com/rss/articles/!!!") is None
+
+
+def test_opaque_links_are_resolved_through_the_article_page() -> None:
+    from types import SimpleNamespace
+
+    from app.search.google_news import resolve_article_url
+
+    class Session:
+        def __init__(self):
+            self.posted = None
+
+        def get(self, url, **kw):
+            assert url == "https://news.google.com/rss/articles/CBMiAU_yqLopaque"
+            return SimpleNamespace(text='<div data-n-a-sg="SIG" data-n-a-ts="1700000000"></div>', raise_for_status=lambda: None)
+
+        def post(self, url, data, **kw):
+            self.posted = data["f.req"]
+            body = (')]}\'\n[["wrb.fr","Fbv4je","[\\"garturlres\\",'
+                    '\\"https://www.newscj.com/news/articleView.html?idxno\\\\u003d3335\\\\u0026p\\\\u003d1\\",1]",null]]')
+            return SimpleNamespace(text=body, raise_for_status=lambda: None)
+
+    session = Session()
+    link = "https://news.google.com/rss/articles/CBMiAU_yqLopaque?oc=5"
+    assert resolve_article_url(link, session=session) == "https://www.newscj.com/news/articleView.html?idxno=3335&p=1"
+    assert "CBMiAU_yqLopaque" in session.posted and "SIG" in session.posted and "1700000000" in session.posted
+
+    class Broken(Session):
+        def get(self, url, **kw):
+            return SimpleNamespace(text="<html>no signature</html>", raise_for_status=lambda: None)
+
+    assert resolve_article_url(link, session=Broken()) is None  # keeps the Google link

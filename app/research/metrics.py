@@ -46,7 +46,7 @@ from app.search.deduplicator import normalize_title
 KST = timezone(timedelta(hours=9))
 METRIC_VERSION = "metrics-v1"
 MIN_RATIO_SAMPLE = 10  # spec §10 initial value
-TOP_KEYWORDS = 20
+TOP_KEYWORDS = 40  # the report drops generic words and shows 20
 COMMENT_SUFFIX = "_COMMENT"
 REGION_SHORT = {"충청남도": "충남", "충청북도": "충북", "경상남도": "경남", "경상북도": "경북", "전라남도": "전남",
                 "전라북도": "전북", "전북특별자치도": "전북", "강원특별자치도": "강원", "경기도": "경기",

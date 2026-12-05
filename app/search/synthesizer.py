@@ -37,10 +37,15 @@ SYNTH_PROMPT = """
 """
 
 
-def select_documents(docs: list[FetchedDocument]) -> list[FetchedDocument]:
-    """Readable documents, official sources first, capped for the context window."""
+def select_documents(docs: list[FetchedDocument], in_period: set[str] | None = None) -> list[FetchedDocument]:
+    """Readable documents, official sources first, capped for the context window.
+
+    With ``in_period`` (result ids published inside the analysis period) those come first: a monthly report
+    needs that month's articles, and undated official pages would otherwise fill all slots.
+    """
     ok = [d for d in docs if d.fetch_status is FetchStatus.OK and d.text]
-    ok.sort(key=lambda d: d.source_type not in _OFFICIAL)  # stable: keeps search order within a group
+    ok.sort(key=lambda d: (in_period is not None and d.result_id not in in_period,
+                           d.source_type not in _OFFICIAL))  # stable: keeps search order within a group
     return ok[:MAX_DOCUMENTS]
 
 
@@ -71,8 +76,10 @@ async def synthesize_facts(
     issue: IssueInput,
     questions: list[ResearchQuestion],
     docs: list[FetchedDocument],
+    *,
+    in_period: set[str] | None = None,
 ) -> FactResearchResult:
-    chosen = select_documents(docs)
+    chosen = select_documents(docs, in_period)
     if not chosen:
         raise ValueError("no readable documents to synthesize")
     out: FactResearchResult = await qwen.chat(SYNTH_PROMPT, _prompt(issue, questions, chosen), FactResearchResult, num_ctx=NUM_CTX)

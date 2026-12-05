@@ -69,7 +69,8 @@ class QwenQueryExpansionService:
         self.transport = transport or _RequestsTransport()
 
     async def chat(
-        self, system: str, user: str, schema: type[BaseModel], *, num_ctx: int | None = None
+        self, system: str, user: str, schema: type[BaseModel], *, num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> Any:
         body = {
             "model": self.model,
@@ -77,7 +78,9 @@ class QwenQueryExpansionService:
             "think": False,
             "format": schema.model_json_schema(),
             # Ollama's default context window is small and silently truncates long prompts.
-            "options": {"temperature": 0.2, **({"num_ctx": num_ctx} if num_ctx else {})},
+            # num_predict caps the answer: a small model writing long prose can loop until the timeout
+            "options": {"temperature": 0.2, **({"num_ctx": num_ctx} if num_ctx else {}),
+                        **({"num_predict": num_predict} if num_predict else {})},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},

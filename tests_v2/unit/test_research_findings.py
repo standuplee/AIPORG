@@ -78,8 +78,8 @@ def test_t10_quote_not_in_the_source_is_excluded_and_cannot_be_approved(tmp_path
 def test_same_payload_is_not_saved_twice_and_a_change_is_a_new_version(tmp_path: Path) -> None:
     engine, findings, issue_id, docs, _ = _setup(tmp_path)
     first = reaction_findings([_reaction("방제가 너무 늦었다")], docs)
-    assert _save(engine, findings, issue_id, first) == {"new": 1, "unchanged": 0, "excluded": 0}
-    assert _save(engine, findings, issue_id, first) == {"new": 0, "unchanged": 1, "excluded": 0}
+    assert _save(engine, findings, issue_id, first) == {"new": 1, "unchanged": 0, "excluded": 0, "superseded": 0}
+    assert _save(engine, findings, issue_id, first) == {"new": 0, "unchanged": 1, "excluded": 0, "superseded": 0}
     old = findings.current(issue_id, "reaction")[0]
     _save(engine, findings, issue_id, reaction_findings([_reaction("너무 늦었다는 생각")], docs))
     new = findings.current(issue_id, "reaction")[0]
@@ -88,6 +88,20 @@ def test_same_payload_is_not_saved_twice_and_a_change_is_a_new_version(tmp_path:
     with pytest.raises(ReviewConflict):  # the reviewer looked at version 1
         findings.review("reaction", old["id"], 1, "approve")
     assert findings.review("reaction", new["id"], 2, "exclude", reason="중복")["status"] == "EXCLUDED"
+
+
+def test_a_rerun_supersedes_unreviewed_findings_it_no_longer_contains(tmp_path: Path) -> None:
+    for name, approve, expected in (("pending", False, "SUPERSEDED"), ("approved", True, "APPROVED")):
+        (tmp_path / name).mkdir()
+        engine, findings, issue_id, docs, _ = _setup(tmp_path / name)
+        _save(engine, findings, issue_id, reaction_findings([_reaction("방제가 너무 늦었다")], docs))
+        if approve:
+            row = findings.current(issue_id, "reaction")[0]
+            findings.review("reaction", row["id"], row["version"], "approve")
+        with engine.begin() as conn:  # the rerun no longer finds it
+            counts = findings.save_on(conn, issue_id, [], replace_kinds=("reaction",))
+        assert counts["superseded"] == (0 if approve else 1)
+        assert findings.current(issue_id, "reaction")[0]["status"] == expected  # a reviewer's call is kept
 
 
 def test_facts_and_topics_keep_their_evidence_documents(tmp_path: Path) -> None:

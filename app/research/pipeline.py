@@ -31,7 +31,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -86,8 +86,10 @@ REACTION_CANDIDATES = "reaction_candidates"
 SAVE_OUTPUTS = "save_outputs"
 # stages that can be run again over the same collection (new imports, new labels), with what depends on them
 GOOGLE_NEWS_LIMIT = 30  # per query; the feed returns up to ~100 with no paging
-RERUNNABLE = {REACTION_CANDIDATES: [REACTION_CANDIDATES, SAVE_OUTPUTS]}
+RERUNNABLE = {REACTION_CANDIDATES: [REACTION_CANDIDATES, SAVE_OUTPUTS],
+              FACT_SYNTHESIZE: [FACT_SYNTHESIZE, REACTION_CANDIDATES, SAVE_OUTPUTS]}
 ISSUE_SCOPE = "issue"
+KST = timezone(timedelta(hours=9))
 
 
 def start_issue_run(
@@ -286,7 +288,14 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
                 doc = FetchedDocument.model_validate(raw)
                 fetched.setdefault(doc.result_id, doc)
         logger.info("  사실 종합: 질문 %d개, 관련 결과 %d건, 본문 문서 %d건", len(questions), len(relevant), len(fetched))
-        fact = _run(synthesize_facts(llm(task), issue, questions, list(fetched.values())))
+        # the month's own documents first (by search date, else the fetched page's date), KST, end inclusive
+        def published(result_id: str):
+            when = (relevant[result_id].published_at if result_id in relevant else None) or fetched[result_id].published_at
+            return when.astimezone(KST).date() if when else None
+
+        in_period = {rid for rid in fetched if (day := published(rid)) and issue.start_date <= day <= issue.end_date}
+        logger.info("  사실 종합 문서: 기간 내 %d건 우선", len(in_period))
+        fact = _run(synthesize_facts(llm(task), issue, questions, list(fetched.values()), in_period=in_period))
         logger.info("  사실 종합 결과: 핵심 사실 %d개, 일정 %d개", len(fact.key_facts), len(fact.timeline))
         used = dict.fromkeys(i for f in [*fact.key_facts, *fact.timeline] for i in f.source_result_ids)
         fact_sources = {i: [relevant[i].title, relevant[i].original_url or relevant[i].url] for i in used if i in relevant}
@@ -478,10 +487,12 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         saved: dict[str, int] = {}
 
         def save_findings(conn) -> None:
-            saved.update(findings.save_on(conn, issue_id, items))
+            saved.update(findings.save_on(conn, issue_id, items, replace_kinds=("fact", "topic", "reaction")))
             logger.info("  검수 대상 저장: 사실 %d·논점 %d·반응 %d건 (새 버전 %d, 변경 없음 %d, 인용 불일치 제외 %d)",
                         sum(1 for f in items if f.kind == "fact"), len(found.topics), len(found.candidates),
                         saved["new"], saved["unchanged"], saved["excluded"])
+            if saved["superseded"]:
+                logger.info("  이전 분석에만 있던 검수 전 항목 %d건은 대체됨(SUPERSEDED)", saved["superseded"])
 
         return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log}, writes=save_findings)
 

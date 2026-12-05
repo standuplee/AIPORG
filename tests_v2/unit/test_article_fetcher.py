@@ -86,6 +86,8 @@ def test_synthesizer_prefers_official_sources_and_drops_unsourced_facts():
     docs = [_doc("n1"), _doc("n2"), _doc("g1", SourceType.GOVERNMENT), _doc("bad", status=FetchStatus.HTTP_ERROR)]
     assert [d.result_id for d in select_documents(docs)] == ["g1", "n1", "n2"]
     assert len(select_documents([_doc(f"n{i}") for i in range(30)])) == 8
+    # a monthly report: the month's articles before undated or older official pages
+    assert [d.result_id for d in select_documents(docs, in_period={"n2"})] == ["n2", "g1", "n1"]
 
     seen = {}
 

@@ -74,10 +74,32 @@ class FindingsRepository:
         self._engine, self._clock = engine, clock
 
     # ------------------------------------------------------------------ save
-    def save_on(self, conn: Connection, issue_id: str, findings: Iterable[Finding]) -> dict[str, int]:
-        """Store findings inside the caller's transaction. Returns counts of new, unchanged and excluded."""
+    def save_on(self, conn: Connection, issue_id: str, findings: Iterable[Finding], *,
+                replace_kinds: Iterable[str] = ()) -> dict[str, int]:
+        """Store findings inside the caller's transaction. Returns counts of new, unchanged, excluded, superseded.
 
-        counts = {"new": 0, "unchanged": 0, "excluded": 0}
+        ``replace_kinds``: this batch is the whole current analysis for those kinds (a rerun of the stage), so an
+        unreviewed finding it no longer contains gets a SUPERSEDED version. Reviewed ones keep the reviewer's call.
+        """
+
+        findings = list(findings)
+        counts = {"new": 0, "unchanged": 0, "excluded": 0, "superseded": 0}
+        for kind in replace_kinds:
+            table = TABLES[kind]
+            keep = {f.entity_key for f in findings if f.kind == kind}
+            latest = select(table.c.entity_key, func.max(table.c.version).label("v")).where(
+                table.c.issue_id == issue_id).group_by(table.c.entity_key).subquery()
+            stale = conn.execute(select(table).join(latest, (table.c.entity_key == latest.c.entity_key)
+                                                    & (table.c.version == latest.c.v))
+                                 .where(table.c.issue_id == issue_id, table.c.status == "PENDING")).mappings().all()
+            for row in stale:
+                if row["entity_key"] in keep:
+                    continue
+                conn.execute(table.insert().values(
+                    id=uuid.uuid4().hex, issue_id=issue_id, entity_key=row["entity_key"], version=row["version"] + 1,
+                    payload_json=row["payload_json"], payload_hash=row["payload_hash"], status="SUPERSEDED",
+                    status_reason="not in the latest analysis", created_at_ms=self._clock()))
+                counts["superseded"] += 1
         for finding in findings:
             table = TABLES[finding.kind]
             payload_hash = cache_key(payload=finding.payload)

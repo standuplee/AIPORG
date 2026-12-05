@@ -31,6 +31,10 @@ AT = datetime(2026, 10, 7, tzinfo=timezone.utc)
 TYPES = ["FACT", "FACT", "DETAIL", "DETAIL", "BACKGROUND", "IMPACT", "IMPACT", "CONCERN", "CONCERN", "REACTION", "FOLLOWUP"]
 
 
+def state_in_period(env):
+    return env.state["in_period"]
+
+
 def _hit(n: int, channel=SearchChannel.NEWS) -> SearchResult:
     return SearchResult(provider=SearchProvider.NAVER, channel=channel, query="q", sort="accuracy",
                         title=f"제목{n}", snippet=f"요약{n}", url=f"https://news.example.com/{n}",
@@ -92,8 +96,9 @@ def env(monkeypatch, tmp_path: Path):
                                 fetch_status=FetchStatus.OK, source_type=SourceType.NEWS, text=f"본문 {r.title}")
                 for r in results]
 
-    async def synthesize_facts(qwen, issue, questions, docs):
+    async def synthesize_facts(qwen, issue, questions, docs, in_period=None):
         calls["synth"] += 1
+        state["in_period"] = in_period
         if state["synth_fails"]:
             state["synth_fails"] -= 1
             raise state.get("synth_exc", ValueError)("synthesis failed")
@@ -172,6 +177,7 @@ def test_full_run_writes_session_and_corpus(env) -> None:
     kinds = Counter(item.kind for item in corpus.items)
     assert kinds == Counter({"FACT": 10, "OPINION": 1})
     assert corpus.search_log[-1]["round"] == "community_dates"
+    assert state_in_period(env) == {_hit(n).result_id for n in range(1, 12)} - {_hit(10).result_id}  # October hits
     assert not list(env.out.glob("*.tmp"))
     assert list((env.out / "raw").rglob("*.json"))  # every page's raw payload is kept
 
