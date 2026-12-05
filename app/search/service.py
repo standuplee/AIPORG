@@ -19,8 +19,11 @@ OPINION_PLAN = [("daum", C.BLOG, "accuracy"), ("daum", C.CAFE, "accuracy"), ("na
 
 
 class SearchService:
-    def __init__(self, naver: SearchProviderBase, daum: SearchProviderBase, community_policies=None) -> None:
+    def __init__(self, naver: SearchProviderBase, daum: SearchProviderBase, community_policies=None,
+                 google_news: SearchProviderBase | None = None) -> None:
         self.providers = {"naver": naver, "daum": daum}
+        if google_news is not None:  # used by the pipeline for news inside the analysis period
+            self.providers["google"] = google_news
         self.community = CommunitySearch(naver, community_policies) if community_policies else None
 
     async def _run(self, plan, query: str, limit: int, page: int = 1) -> list[SearchResult]:

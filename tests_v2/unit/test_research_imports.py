@@ -4,6 +4,8 @@ comment periods judged on their own dates (T06), captures flagged for review (T0
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from sqlalchemy import select
 
 from app.orchestration.models import orchestration_metadata, research_documents
@@ -73,6 +75,17 @@ def test_t05_resending_a_batch_creates_nothing_new(tmp_path: Path) -> None:
     assert [r["status"] for r in first] == ["accepted", "accepted"]
     assert [r["status"] for r in again] == ["duplicate", "duplicate"]
     assert collection.counts()["documents"] == 2 and len(imports.items(run_id)) == 2
+
+
+def test_a_batch_id_cannot_be_reused_for_another_run(tmp_path: Path) -> None:
+    engine, collection, imports, run, _, _ = _setup(tmp_path)
+    run("batch-1", [_row(url="https://cafe.naver.com/x/1", text="재선충 방제 일정 문의")])
+    other = TaskRepository(engine).create_run({})
+    with engine.begin() as conn:
+        other_issue = collection.ensure_issue_on(conn, other, "소나무재선충병")
+    with pytest.raises(ValueError, match="already belongs"):
+        imports.import_batch(other, other_issue, "batch-1", [_row(url="https://cafe.naver.com/x/1", text="t")],
+                             purpose="OPINION_CORPUS", start=START, end=END)
 
 
 def test_t06_comment_period_is_judged_on_the_comment_date(tmp_path: Path) -> None:

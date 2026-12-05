@@ -148,7 +148,8 @@ def env(monkeypatch, tmp_path: Path):
         handlers = pipeline.build_handlers(repo, qwen=Qwen(), search=Search(), community=community)
         return Worker(repo, handlers, worker_id="test")
 
-    return SimpleNamespace(repo=repo, calls=calls, worker=worker, state=state, out=tmp_path / "out", post=post)
+    return SimpleNamespace(repo=repo, calls=calls, worker=worker, state=state, out=tmp_path / "out", post=post,
+                           search=Search)
 
 
 ONE_ROUND = {"max_rounds": 1}
@@ -360,6 +361,8 @@ def test_metrics_count_valid_documents_by_channel_and_only_reviewed_reactions(en
     assert draft["total_posts"] == 3 and sum(c["share"] for c in draft["channels"]) == pytest.approx(100, abs=0.2)  # rounded to 0.1
     assert [w["posts"] for w in draft["weekly"]] == [2, 0, 1, 0, 0]  # 7 Oct blog+news, 20 Oct video
     assert draft["browser_contribution"] == 2
+    words = {k["keyword"] for k in draft["keywords"]}
+    assert words and not words & {"소나무", "재선충", "소나무재선충병"}  # the issue's own search words are not keywords
     assert draft["sentiment"]["public"]["n"] == 1 and draft["sentiment"]["public"]["judgement"] == "방향 판단 어려움"
 
     final = service.compute(run_id, provisional=False)
@@ -367,3 +370,59 @@ def test_metrics_count_valid_documents_by_channel_and_only_reviewed_reactions(en
     findings.review("reaction", reaction["id"], reaction["version"], "approve")
     assert service.compute(run_id, provisional=False)["sentiment"]["public"]["n"] == 1
     assert service.latest(run_id, provisional=False)["sentiment"]["public"]["n"] == 1
+
+
+def test_reaction_stage_reruns_after_a_late_import(env) -> None:
+    from app.orchestration.repository import TaskStatus as S
+    from app.research.collect import CollectionRepository
+    from app.research.imports import ImportRepository
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+    assert [r.channel.value for r in env.state["corpus"]] == ["BLOG"]
+
+    issue_id = CollectionRepository(env.repo.engine).issue_id(run_id, ISSUE.issue)
+    ImportRepository(env.repo.engine).import_batch(run_id, issue_id, "late", [
+        {"platform": "youtube", "content_type": "video", "external_id": "v9", "title": "재선충 방제 현장",
+         "published_at": "2026-10-12T00:00:00+09:00", "captured_at": "2026-11-20T00:00:00+09:00",
+         "collection_method": "youtube_api"}], purpose="OPINION_CORPUS", start=ISSUE.start_date, end=ISSUE.end_date)
+    count = env.repo.requeue(run_id, [S.COMPLETED], stages=pipeline.RERUNNABLE[pipeline.REACTION_CANDIDATES])
+    assert count == 2  # the reaction stage and the outputs that depend on it; nothing else
+    env.worker(community=None).run_until_idle()
+    assert [r.channel.value for r in env.state["corpus"]] == ["BLOG", "YOUTUBE"]
+    assert env.calls["expand"] == 1 and env.repo.get_task(next(
+        t["id"] for t in env.repo.tasks(run_id) if t["stage"] == pipeline.SAVE_OUTPUTS))["status"] == "COMPLETED"
+
+
+def test_google_news_queries_carry_the_period_and_feed_fact_questions(env, monkeypatch) -> None:
+    from app.research.collect import CollectionRepository
+    from app.research.metrics import MetricsService
+
+    asked = []
+
+    class GoogleNews:
+        channels = frozenset([SearchChannel.NEWS])
+
+        async def search(self, query, channel, limit=10, sort="accuracy", page=1):
+            asked.append((query, limit))
+            n = int(query.split()[0][1:])
+            return [SearchResult(provider=SearchProvider.GOOGLE_NEWS, channel=SearchChannel.NEWS, query=query,
+                                 sort="accuracy", title=f"구글 제목{n}", snippet="s", url=f"https://press.example.com/{n}",
+                                 published_at=datetime(2026, 10, 20, tzinfo=timezone.utc), rank=1)]
+
+    monkeypatch.setitem(env.search.providers, "google", GoogleNews())
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+
+    assert asked == [("q1 after:2026-10-01 before:2026-11-01", pipeline.GOOGLE_NEWS_LIMIT)]
+    question = env.repo.get_task(next(t["id"] for t in env.repo.tasks(run_id) if t["stage"] == pipeline.FACT_QUESTION))
+    assert len(question["payload"]["queries"][0]["query_ids"]) == 6  # five Naver/Daum engines + Google News
+    collection = CollectionRepository(env.repo.engine)
+    google = [q for q in collection.queries_of(collection.issue_id(run_id, ISSUE.issue), "FACT_RESEARCH")
+              if q["provider"] == "google"]
+    assert [q["channel"] for q in google] == ["NEWS"]
+    news = next(c for c in MetricsService(env.repo.engine).compute(run_id, provisional=True)["channels"]
+                if c["channel"] == "NEWS")
+    assert news["posts"] == 2  # the Naver article and the Google one, both in October

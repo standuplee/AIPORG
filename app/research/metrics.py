@@ -41,12 +41,16 @@ from app.orchestration.models import (
     research_search_pages,
 )
 from app.orchestration.repository import Clock, _system_clock_ms
+from app.search.deduplicator import normalize_title
 
 KST = timezone(timedelta(hours=9))
 METRIC_VERSION = "metrics-v1"
 MIN_RATIO_SAMPLE = 10  # spec §10 initial value
 TOP_KEYWORDS = 20
 COMMENT_SUFFIX = "_COMMENT"
+REGION_SHORT = {"충청남도": "충남", "충청북도": "충북", "경상남도": "경남", "경상북도": "경북", "전라남도": "전남",
+                "전라북도": "전북", "전북특별자치도": "전북", "강원특별자치도": "강원", "경기도": "경기",
+                "제주특별자치도": "제주", "세종특별자치시": "세종"}
 
 def week_bucket(day: date) -> str:
     last = calendar.monthrange(day.year, day.month)[1]
@@ -115,15 +119,20 @@ class MetricsService:
         with self._engine.connect() as conn:
             # fact-search news published in the period (one document once, whatever query found it)
             news = conn.execute(
-                select(research_documents.c.id, research_documents.c.published_at_ms, research_queries.c.channel)
+                select(research_documents.c.id, research_documents.c.published_at_ms, research_queries.c.channel,
+                       research_discoveries.c.item_json)
                 .join(research_discoveries, research_discoveries.c.document_id == research_documents.c.id)
                 .join(research_queries, research_queries.c.id == research_discoveries.c.query_id)
                 .where(research_queries.c.issue_id == issue_id, research_queries.c.purpose != "OPINION_CORPUS",
                        research_queries.c.channel == "NEWS")).all()
-            for row in news:
+            # the same article from Naver and Google News can be two documents when its press URL is unknown
+            titles: set[str] = set()
+            for row in sorted(news, key=lambda r: r.id):
                 day = in_period(row.published_at_ms)
-                if day:
-                    posts.setdefault(row.id, {"channel": "NEWS", "day": day, "comment": False})
+                title = normalize_title(json.loads(row.item_json).get("title", ""))
+                if day and row.id not in posts and not (title and title in titles):
+                    titles.add(title)
+                    posts[row.id] = {"channel": "NEWS", "day": day, "comment": False}
             # imports published in the period; comments apart
             imported = conn.execute(
                 select(research_import_items.c.document_id, research_import_items.c.period, research_documents.c.type,
@@ -180,7 +189,8 @@ class MetricsService:
                    if d <= calendar.monthrange(start.year, start.month)[1]]
         trend = [{"week": b, "posts": weekly.get(b, 0)} for b in buckets] if start.month == end.month else None
 
-        keywords = self._keywords(list(posts), issue)
+        plan = next(iter(TaskRepository(self._engine).stage_results(run_id, "plan").values()), {})
+        keywords = self._keywords(list(posts), issue, plan.get("protected_terms", []))
         browser = sum(1 for doc_id in imported_ids if doc_id not in api_found)
 
         findings = FindingsRepository(self._engine)
@@ -197,7 +207,9 @@ class MetricsService:
         labeled = [r["payload"]["label"] for r in reactions if r["payload"].get("label")]
         sentiment = {
             "public": sentiment_summary([l for l in labeled if l.get("public")]),
-            "stakeholder": sentiment_summary([l for l in labeled if not l.get("public")]),
+            # officials, politicians, organizations and reporters; a speaker the text does not name is neither
+            "stakeholder": sentiment_summary([l for l in labeled if l["author_type"] not in ("public", "unknown")]),
+            "unknown_author": sentiment_summary([l for l in labeled if l["author_type"] == "unknown"]),
             "unlabeled": len(reactions) - len(labeled),
             "reactions": len(reactions),
             "by_author": dict(Counter(l["author_type"] for l in labeled)),
@@ -222,7 +234,10 @@ class MetricsService:
         self._store(run_id, f"issue:{issue['issue']}", provisional, payload)
         return payload
 
-    def _keywords(self, document_ids: list[str], issue: dict[str, Any]) -> list[dict[str, Any]]:
+    def _keywords(self, document_ids: list[str], issue: dict[str, Any], issue_terms: Iterable[str] = ()) -> list[dict[str, Any]]:
+        """The issue's own words (its name, protected terms, region) are what every document was searched
+        for, so they are not reported as keywords; nor are fragments of them ("소나무", "선충")."""
+
         from app.analytics.service import _extract_keyword_tokens
         from app.search.opinion import GENERIC_KEYWORDS
 
@@ -236,10 +251,13 @@ class MetricsService:
         for row in rows:
             text[row.document_id] += f" {row.title} {row.text}"
         stop = {w.casefold() for w in GENERIC_KEYWORDS} | self._stopwords
+        region = issue.get("region", "")
+        own = [re.sub(r"\s+", "", t).casefold() for t in (issue["issue"], region, REGION_SHORT.get(region, ""), *issue_terms) if t]
         df: Counter = Counter()
         for doc_id, body in text.items():
             squashed = re.sub(r"\s+", "", body).casefold()
-            terms = {t for t in _extract_keyword_tokens(body) if len(t) >= 2 and t.casefold() not in stop}
+            terms = {t for t in _extract_keyword_tokens(body) if len(t) >= 2 and t.casefold() not in stop
+                     and not any(re.sub(r"\s+", "", t).casefold() in w for w in own)}
             df.update(t for t in terms if re.sub(r"\s+", "", t).casefold() in squashed)  # must occur verbatim
         ranked = sorted(df.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_KEYWORDS]
         return [{"rank": i, "keyword": k, "doc_count": n} for i, (k, n) in enumerate(ranked, 1)]
@@ -262,7 +280,7 @@ class MetricsService:
 
 def render_text(m: dict[str, Any]) -> str:
     lines = [f"[{m['issue']}] {m['period'][0]}~{m['period'][1]} {'잠정' if m['provisional'] else '확정'} 통계",
-             f"게시물 {m['total_posts']}건, 댓글 {m['total_comments']}건 (브라우저·수동 자료로 처음 확보 {m['browser_contribution']}건)"]
+             f"게시물 {m['total_posts']}건, 댓글 {m['total_comments']}건 (검색 API가 아닌 가져온 자료로 처음 확보 {m['browser_contribution']}건)"]
     for c in m["channels"]:
         share = "-" if c["share"] is None else f"{c['share']}%"
         lines.append(f"  {c['channel']:<10} {c['status']:<14} 게시물 {c['posts']:>4} ({share}) 댓글 {c['comments']}"
@@ -273,10 +291,10 @@ def render_text(m: dict[str, Any]) -> str:
     for t in m["topics"]:
         lines.append(f"  논점 {t['topic']}: 문서 {t['documents']}건 {'★' * (t['stars'] or 0)}")
     s = m["sentiment"]
-    for who in ("public", "stakeholder"):
+    for who in ("public", "stakeholder", "unknown_author"):
         part = s[who]
         ratio = f" {part['ratios']}" if "ratios" in part else ""
-        lines.append(f"감성({'시민' if who == 'public' else '이해관계자'}): n={part['n']} {part['counts']} — {part['judgement']}{ratio}")
+        lines.append(f"감성({ {'public': '시민', 'stakeholder': '이해관계자', 'unknown_author': '주체 미상'}[who] }): n={part['n']} {part['counts']} — {part['judgement']}{ratio}")
     lines.append(f"반응 {s['reactions']}건 중 라벨 없음 {s['unlabeled']}건, 주체별 {s['by_author']}")
     lines += [f"한계: {x}" for x in m["limits"]]
     return "\n".join(lines)

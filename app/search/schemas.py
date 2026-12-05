@@ -12,6 +12,7 @@ from app.schemas.common import SchemaBase
 class SearchProvider(str, Enum):
     NAVER = "NAVER"
     DAUM = "DAUM"
+    GOOGLE_NEWS = "GOOGLE_NEWS"  # public RSS feed with a date range (app/search/google_news.py)
     IMPORT = "IMPORT"  # browser/capture/API batches (app/research/imports.py), not a search engine
 
 

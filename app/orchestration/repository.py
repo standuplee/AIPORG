@@ -351,8 +351,13 @@ class TaskRepository:
             ))
             self._event(conn, row["run_id"], task_id, "warning", "task_waiting_user", {"reason": reason[:500]})
 
-    def requeue(self, run_id: str, statuses: Iterable[TaskStatus], *, reset_attempts: bool = True) -> int:
-        """Selective retry: put FAILED_FINAL / WAITING_USER tasks back to PENDING."""
+    def requeue(self, run_id: str, statuses: Iterable[TaskStatus], *, reset_attempts: bool = True,
+                stages: Optional[Iterable[str]] = None) -> int:
+        """Selective retry: put FAILED_FINAL / WAITING_USER tasks back to PENDING.
+
+        With ``stages`` (and COMPLETED among the statuses) it reruns finished stages, e.g. the reaction stage
+        after new imports; their old results stay until the rerun completes and replaces them.
+        """
 
         values = [s.value for s in statuses]
         now = self._clock()
@@ -360,10 +365,13 @@ class TaskRepository:
         if reset_attempts:
             changes["attempt"] = 0
         with self._tx() as conn:
-            result = conn.execute(update(research_tasks).where(
-                research_tasks.c.run_id == run_id, research_tasks.c.status.in_(values),
-            ).values(**changes))
-            self._event(conn, run_id, None, "info", "tasks_requeued", {"from": values, "count": result.rowcount})
+            where = [research_tasks.c.run_id == run_id, research_tasks.c.status.in_(values)]
+            if stages is not None:
+                stages = list(stages)
+                where.append(research_tasks.c.stage.in_(stages))
+            result = conn.execute(update(research_tasks).where(*where).values(**changes))
+            self._event(conn, run_id, None, "info", "tasks_requeued",
+                        {"from": values, "stages": stages, "count": result.rowcount})
             return result.rowcount
 
     def get_task(self, task_id: str) -> dict[str, Any]:

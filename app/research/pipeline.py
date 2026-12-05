@@ -64,6 +64,7 @@ from app.search.opinion import (
 )
 from app.search.deduplicator import deduplicate
 from app.search.schemas import SearchChannel, SearchResult
+from app.search.google_news import period_query
 from app.search.service import FACT_PLAN, OPINION_PLAN
 from app.search.synthesizer import synthesize_facts
 
@@ -83,6 +84,9 @@ BROWSER_SUPPLEMENT = "browser_supplement"
 COMMUNITY_DATES = "community_dates"
 REACTION_CANDIDATES = "reaction_candidates"
 SAVE_OUTPUTS = "save_outputs"
+# stages that can be run again over the same collection (new imports, new labels), with what depends on them
+GOOGLE_NEWS_LIMIT = 30  # per query; the feed returns up to ~100 with no paging
+RERUNNABLE = {REACTION_CANDIDATES: [REACTION_CANDIDATES, SAVE_OUTPUTS]}
 ISSUE_SCOPE = "issue"
 
 
@@ -201,6 +205,18 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
                         ids.append(query_id)
                         page_tasks.append(repo.enqueue_on(conn, run_id, COLLECT_PAGE, f"{query_id}:1",
                                                           {"query_id": query_id, "cursor": "1"}, depends_on=[task.id]))
+                    if "google" in search.providers:
+                        # Naver news has no date range; Google News takes the period in the query (spec §5)
+                        issue = cfg["issue"]
+                        text = period_query(query.query, date.fromisoformat(issue["start_date"]),
+                                            date.fromisoformat(issue["end_date"]))
+                        query_id = collection.ensure_query_on(
+                            conn, issue_id, purpose=query.search_purpose.value, provider="google",
+                            channel=SearchChannel.NEWS.value, sort="accuracy", text=text)
+                        ids.append(query_id)
+                        page_tasks.append(repo.enqueue_on(conn, run_id, COLLECT_PAGE, f"{query_id}:1",
+                                                          {"query_id": query_id, "cursor": "1",
+                                                           "limit": GOOGLE_NEWS_LIMIT}, depends_on=[task.id]))
                     queries.append({"text": query.query, "query_ids": ids})
                 if queries:
                     question_tasks.append(repo.enqueue_on(conn, run_id, FACT_QUESTION, q.id,
@@ -655,13 +671,15 @@ def _services(with_community: bool):
     from app.core.config import get_settings
     from app.research.query_expansion import QwenQueryExpansionService
     from app.search.daum import DaumSearchProvider
+    from app.search.google_news import GoogleNewsProvider
     from app.search.naver import NaverSearchProvider
     from app.search.service import SearchService
 
     s = get_settings()
     policies = load_policies()
     search = SearchService(naver=NaverSearchProvider(s.naver_client_id or "", s.naver_client_secret or ""),
-                           daum=DaumSearchProvider(s.kakao_rest_api_key or ""), community_policies=policies)
+                           daum=DaumSearchProvider(s.kakao_rest_api_key or ""), community_policies=policies,
+                           google_news=GoogleNewsProvider())
     community = (CommunityCollector(client_id=s.naver_client_id or "", client_secret=s.naver_client_secret or "",
                                     policies=policies) if with_community else None)
     return QwenQueryExpansionService(), search, community
@@ -723,6 +741,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     start.add_argument("--no-community", action="store_true")
     for name in ("resume", "retry", "status"):
         sub.add_parser(name).add_argument("--run-id", required=True)
+    rerun = sub.add_parser("rerun", help="run finished stages again, e.g. reactions after new imports")
+    rerun.add_argument("--run-id", required=True)
+    rerun.add_argument("--stage", choices=sorted(RERUNNABLE), required=True)
     args = parser.parse_args(argv)
     load_dotenv()
     repo = _repository()
@@ -741,6 +762,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         _check_version(repo, args.run_id)
         count = repo.requeue(args.run_id, [TaskStatus.FAILED_FINAL, TaskStatus.WAITING_USER])
         print(f"{count} task(s) queued again")
+        _drain(repo, args.run_id)
+    elif args.command == "rerun":
+        _check_version(repo, args.run_id)
+        stages = RERUNNABLE[args.stage]
+        count = repo.requeue(args.run_id, [TaskStatus.COMPLETED, TaskStatus.FAILED_FINAL], stages=stages)
+        print(f"{count} task(s) queued again: {', '.join(stages)}")
         _drain(repo, args.run_id)
     else:
         _print_status(repo, args.run_id)

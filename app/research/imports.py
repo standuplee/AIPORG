@@ -199,8 +199,12 @@ class ImportRepository:
         now = self._clock()
         results = []
         with self._engine.begin() as conn:
-            if conn.execute(select(research_import_batches.c.id).where(
-                    research_import_batches.c.id == batch_id)).scalar_one_or_none() is None:
+            owner = conn.execute(select(research_import_batches.c.run_id).where(
+                research_import_batches.c.id == batch_id)).scalar_one_or_none()
+            if owner is not None and owner != run_id:
+                # otherwise every row would read as a duplicate and the new run would silently get nothing
+                raise ValueError(f"batch {batch_id} already belongs to run {owner}; use another --batch-id")
+            if owner is None:
                 conn.execute(research_import_batches.insert().values(
                     id=batch_id, run_id=run_id, issue_id=issue_id, purpose=purpose, source=source, received_at_ms=now))
             for index, row in enumerate(rows):
@@ -474,7 +478,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     collection = CollectionRepository(repo.engine)
     with repo.engine.begin() as conn:
         issue_id = collection.ensure_issue_on(conn, args.run_id, issue["issue"])
-    batch_id = args.batch_id or f"{args.file.stem}-{cache_key(file=args.file.read_text(encoding='utf-8'))[:12]}"
+    batch_id = args.batch_id or f"{args.file.stem}-{cache_key(run=args.run_id, file=args.file.read_text(encoding='utf-8'))[:12]}"
     results = ImportRepository(repo.engine).import_batch(
         args.run_id, issue_id, batch_id, read_batch(args.file), purpose=args.purpose,
         start=date.fromisoformat(issue["start_date"]), end=date.fromisoformat(issue["end_date"]), source=str(args.file))
