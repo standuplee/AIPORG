@@ -329,3 +329,19 @@ research_metrics = Table(
     Column("created_at_ms", BigInteger, nullable=False),
     Index("ix_research_metrics_run", "run_id", "provisional", "id"),
 )
+
+
+# P1-B step 7: one issue's report section; every edit is a new version, CONFIRMED is what the month uses
+research_issue_outputs = Table(
+    "research_issue_outputs",
+    orchestration_metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(32), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("status", String(16), nullable=False),  # DRAFT | CONFIRMED
+    Column("input_hash", String(64), nullable=False),
+    Column("payload_json", Text, nullable=False),
+    Column("editor", String(128)),
+    Column("created_at_ms", BigInteger, nullable=False),
+    UniqueConstraint("run_id", "version", name="uq_research_issue_outputs_version"),
+)

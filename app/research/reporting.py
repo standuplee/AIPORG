@@ -257,6 +257,23 @@ def numbers_in(text: str) -> set[str]:
     return out
 
 
+_ENDINGS = [("되었다", "됨"), ("나타났다", "나타남"), ("입니다", "임"), ("합니다", "함"), ("됩니다", "됨"),
+            ("습니다", "음"), ("했다", "함"), ("됐다", "됨"), ("였다", "였음"), ("한다", "함"), ("된다", "됨"),
+            ("있다", "있음"), ("없다", "없음"), ("보인다", "보임"), ("이다", "임"), ("났다", "남"), ("졌다", "짐"),
+            ("왔다", "옴"), ("냈다", "냄"), ("었다", "었음"), ("았다", "았음"), ("렸다", "림"), ("켰다", "킴"),
+            ("필요하다", "필요함"), ("어렵다", "어려움"), ("많다", "많음"), ("적다", "적음"), ("높다", "높음"),
+            ("낮다", "낮음"), ("크다", "큼"), ("같다", "같음"), ("않다", "않음")]
+_ENDING_AT = r"(?=\s*(?:\[S\d+\]\s*)*(?:[.。｡]|$))"
+
+
+def report_style(text: str) -> str:
+    """Sentence endings in report style (~함/~임/~됨): the model often writes ~다 whatever it is told."""
+
+    for plain, short in _ENDINGS:
+        text = re.sub(plain + _ENDING_AT, short, text, flags=re.M)
+    return text
+
+
 _PLAIN_ENDING = re.compile(r"(?:다|요)(?:[.。｡](?=\s|\[|$)|$)", re.M)  # "작년보다 많음" is not an ending
 
 
@@ -372,12 +389,12 @@ class ReportWriter:
         system = STYLE + instruction
         try:
             draft = await self._ask(system, payload, SectionDraft, tokens=SECTION_TOKENS)
-            draft.text = resolve_aliases(draft.text, aliases or {})
+            draft.text = report_style(resolve_aliases(draft.text, aliases or {}))
             problems = verify_text(draft.text, allowed, source_ids)
             if problems:
                 draft = await self._ask(system + "\n이전 답의 문제: " + "; ".join(problems) + " — 고쳐서 다시 쓴다.",
                                         payload, SectionDraft, tokens=SECTION_TOKENS)
-                draft.text = resolve_aliases(draft.text, aliases or {})
+                draft.text = report_style(resolve_aliases(draft.text, aliases or {}))
                 problems = verify_text(draft.text, allowed, source_ids)
         except Exception as exc:  # timeout, cut-off JSON: keep the rest of the report, mark this part
             report.problems.append(f"{label}: 생성 실패 ({type(exc).__name__})")

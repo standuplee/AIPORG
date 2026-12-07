@@ -78,8 +78,8 @@ def test_t10_quote_not_in_the_source_is_excluded_and_cannot_be_approved(tmp_path
 def test_same_payload_is_not_saved_twice_and_a_change_is_a_new_version(tmp_path: Path) -> None:
     engine, findings, issue_id, docs, _ = _setup(tmp_path)
     first = reaction_findings([_reaction("방제가 너무 늦었다")], docs)
-    assert _save(engine, findings, issue_id, first) == {"new": 1, "unchanged": 0, "excluded": 0, "superseded": 0}
-    assert _save(engine, findings, issue_id, first) == {"new": 0, "unchanged": 1, "excluded": 0, "superseded": 0}
+    assert _save(engine, findings, issue_id, first) == {"new": 1, "unchanged": 0, "excluded": 0, "superseded": 0, "kept_reviewed": 0}
+    assert _save(engine, findings, issue_id, first) == {"new": 0, "unchanged": 1, "excluded": 0, "superseded": 0, "kept_reviewed": 0}
     old = findings.current(issue_id, "reaction")[0]
     _save(engine, findings, issue_id, reaction_findings([_reaction("너무 늦었다는 생각")], docs))
     new = findings.current(issue_id, "reaction")[0]
@@ -102,6 +102,26 @@ def test_a_rerun_supersedes_unreviewed_findings_it_no_longer_contains(tmp_path: 
             counts = findings.save_on(conn, issue_id, [], replace_kinds=("reaction",))
         assert counts["superseded"] == (0 if approve else 1)
         assert findings.current(issue_id, "reaction")[0]["status"] == expected  # a reviewer's call is kept
+
+
+def test_a_correction_is_a_new_reviewed_version_that_reruns_do_not_overwrite(tmp_path: Path) -> None:
+    engine, findings, issue_id, docs, _ = _setup(tmp_path)
+    items = reaction_findings([_reaction("방제가 너무 늦었다")], docs,
+                              {POST.result_id: {"author_type": "unknown", "sentiment": "positive", "public": False}})
+    _save(engine, findings, issue_id, items)
+    row = findings.current(issue_id, "reaction")[0]
+    out = findings.correct("reaction", row["id"], row["version"],
+                           {"label": {"author_type": "public", "public": True, "sentiment": "negative"}}, "approve",
+                           reviewer="검수자")
+    now = findings.current(issue_id, "reaction")[0]
+    assert (now["version"], now["status"]) == (2, "APPROVED") and out["version"] == 2
+    assert now["payload"]["label"] == {"author_type": "public", "sentiment": "negative", "public": True}
+    assert now["evidence"][0]["quote_verified"] == 1  # evidence carried over
+    assert findings.reviews(now["id"])[0]["reason"] == "수정: label"
+    with pytest.raises(ReviewConflict):
+        findings.correct("reaction", row["id"], row["version"], {}, "approve")
+    assert _save(engine, findings, issue_id, items)["kept_reviewed"] == 1  # the rerun keeps the correction
+    assert findings.current(issue_id, "reaction")[0]["version"] == 2
 
 
 def test_facts_and_topics_keep_their_evidence_documents(tmp_path: Path) -> None:

@@ -83,7 +83,7 @@ class FindingsRepository:
         """
 
         findings = list(findings)
-        counts = {"new": 0, "unchanged": 0, "excluded": 0, "superseded": 0}
+        counts = {"new": 0, "unchanged": 0, "excluded": 0, "superseded": 0, "kept_reviewed": 0}
         for kind in replace_kinds:
             table = TABLES[kind]
             keep = {f.entity_key for f in findings if f.kind == kind}
@@ -107,6 +107,9 @@ class FindingsRepository:
                                    .order_by(table.c.version.desc()).limit(1)).mappings().first()
             if current is not None and current["payload_hash"] == payload_hash:
                 counts["unchanged"] += 1
+                continue
+            if current is not None and current["status"] not in ("PENDING", "SUPERSEDED"):
+                counts["kept_reviewed"] += 1  # a rerun never overwrites a reviewer's decision or correction
                 continue
             status, reason = "PENDING", None
             verified = []
@@ -158,6 +161,43 @@ class FindingsRepository:
                 entity_type=kind, entity_id=entity_id, entity_version=entity_version, decision=status, reason=reason,
                 reviewer=reviewer, reviewed_at_ms=self._clock()))
         return {"entity_id": entity_id, "version": entity_version, "status": status}
+
+    def correct(self, kind: str, entity_id: str, entity_version: int, updates: dict[str, Any], decision: str, *,
+                reason: Optional[str] = None, reviewer: Optional[str] = None) -> dict[str, Any]:
+        """A reviewer's correction (e.g. the speaker or sentiment of a reaction, the date of a fact): a new version
+        with the corrected payload and the decision, the evidence carried over, and the review recorded."""
+
+        table = TABLES[kind]
+        status = DECISIONS.get(decision, decision.upper())
+        if status not in DECISIONS.values():
+            raise ValueError(f"unknown decision {decision!r}")
+        with self._engine.begin() as conn:
+            row = conn.execute(select(table).where(table.c.id == entity_id)).mappings().one()
+            latest = conn.execute(select(func.max(table.c.version)).where(
+                table.c.issue_id == row["issue_id"], table.c.entity_key == row["entity_key"])).scalar_one()
+            if row["version"] != entity_version or latest != entity_version:
+                raise ReviewConflict(f"{kind} {row['entity_key']} is at version {latest}, reviewed {entity_version}")
+            evidence = conn.execute(select(research_evidence).where(
+                research_evidence.c.entity_type == kind, research_evidence.c.entity_id == entity_id)).mappings().all()
+            if status == "APPROVED" and kind == "reaction" and not any(e["quote_verified"] for e in evidence):
+                raise ReviewRefused("a reaction can only be approved with a quote found in its source")
+            payload = json.loads(row["payload_json"])
+            for key, value in updates.items():
+                payload[key] = {**payload[key], **value} if isinstance(value, dict) and isinstance(payload.get(key), dict) \
+                    else value
+            new_id = uuid.uuid4().hex
+            conn.execute(table.insert().values(
+                id=new_id, issue_id=row["issue_id"], entity_key=row["entity_key"], version=entity_version + 1,
+                payload_json=canonical_json(payload), payload_hash=cache_key(payload=payload), status=status,
+                status_reason=reason, created_at_ms=self._clock()))
+            for e in evidence:
+                conn.execute(research_evidence.insert().values(
+                    entity_type=kind, entity_id=new_id, document_id=e["document_id"], result_id=e["result_id"],
+                    quote=e["quote"], quote_verified=e["quote_verified"], locator=e["locator"]))
+            conn.execute(research_reviews.insert().values(
+                entity_type=kind, entity_id=new_id, entity_version=entity_version + 1, decision=status,
+                reason=reason or f"수정: {', '.join(updates)}", reviewer=reviewer, reviewed_at_ms=self._clock()))
+        return {"entity_id": new_id, "version": entity_version + 1, "status": status}
 
     # ----------------------------------------------------------------- reads
     def current(self, issue_id: str, kind: str, *, status: Optional[str] = None) -> list[dict[str, Any]]:

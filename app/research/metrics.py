@@ -87,7 +87,9 @@ class MetricsService:
         self._engine, self._clock = engine, clock
         self._stopwords = {w.casefold() for w in stopwords}
 
-    def compute(self, run_id: str, *, provisional: bool) -> dict[str, Any]:
+    def compute(self, run_id: str, *, provisional: bool, store: bool = True) -> dict[str, Any]:
+        """``store=False`` for screens that only show the numbers (no snapshot row per page view)."""
+
         from app.research.clean import FILTER_VERSION, Decision
         from app.research.collect import CollectionRepository
         from app.research.findings import FindingsRepository
@@ -185,6 +187,9 @@ class MetricsService:
             })
 
         weekly = Counter(week_bucket(p["day"]) for p in posts.values() if p["day"] and not p["comment"])
+        daily_news = Counter(p["day"].isoformat() for p in posts.values()
+                             if p["day"] and not p["comment"] and p["channel"] == "NEWS")
+        peaks = [{"date": d, "posts": n} for d, n in sorted(daily_news.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
         buckets = [week_bucket(date(start.year, start.month, d)) for d in (1, 8, 15, 22, 29)
                    if d <= calendar.monthrange(start.year, start.month)[1]]
         trend = [{"week": b, "posts": weekly.get(b, 0)} for b in buckets] if start.month == end.month else None
@@ -228,10 +233,11 @@ class MetricsService:
             "metric_version": METRIC_VERSION, "provisional": provisional, "issue": issue["issue"],
             "period": [issue["start_date"], issue["end_date"]], "total_posts": total,
             "total_comments": sum(comment_count.values()), "channels": channels, "weekly": trend,
-            "keywords": keywords, "browser_contribution": browser, "topics": topic_rows, "sentiment": sentiment,
+            "keywords": keywords, "browser_contribution": browser, "news_peaks": peaks, "topics": topic_rows, "sentiment": sentiment,
             "limits": limits,
         }
-        self._store(run_id, f"issue:{issue['issue']}", provisional, payload)
+        if store:
+            self._store(run_id, f"issue:{issue['issue']}", provisional, payload)
         return payload
 
     def _keywords(self, document_ids: list[str], issue: dict[str, Any], issue_terms: Iterable[str] = ()) -> list[dict[str, Any]]:

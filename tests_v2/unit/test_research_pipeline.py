@@ -432,3 +432,102 @@ def test_google_news_queries_carry_the_period_and_feed_fact_questions(env, monke
     news = next(c for c in MetricsService(env.repo.engine).compute(run_id, provisional=True)["channels"]
                 if c["channel"] == "NEWS")
     assert news["posts"] == 2  # the Naver article and the Google one, both in October
+
+
+def test_issue_review_screen_data_and_decisions(env) -> None:  # streamlit_app/issue_review.py, steps 1~6
+    from app.research.review_view import IssueReview, runs
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+
+    assert runs(env.repo.engine)[0]["run_id"] == run_id
+    review = IssueReview(env.repo.engine, run_id)
+    plan = review.plan()
+    assert plan["protected_terms"] == ["재선충"] and plan["opinion_queries"]
+    assert any(t["상태"] == "WAITING_USER" for t in plan["open_tasks"])  # short channels ask for a supplement
+    summary = review.collection_summary()
+    assert next(d for d in summary["decisions"] if d["채널"] == "BLOG")["유효"] == 1
+    assert summary["documents"][0]["판정"] == "유효"
+
+    facts, reactions = review.facts(), review.reactions()
+    assert facts and all(f["결정"] == "미검토" for f in facts)
+    assert reactions[0]["주체"] == "시민" and reactions[0]["원문 확인"] is True
+    assert review.progress()["5"] == {"전체": 1, "미검토": 1}
+
+    edited = [{**facts[0], "결정": "승인"}, *({**f, "결정": "제외"} for f in facts[1:])]
+    assert review.apply("fact", facts, edited, reviewer="t") == {"승인": 1, "제외": len(facts) - 1}
+    corrected = [{**reactions[0], "주체": "공공기관", "감성": "중립"}]
+    assert review.apply("reaction", reactions, corrected, reviewer="t") == {"수정": 1}
+    after = review.reactions()[0]
+    assert (after["주체"], after["감성"], after["결정"], after["version"]) == ("공공기관", "중립", "승인", 2)
+    assert review.apply("reaction", reactions, corrected, reviewer="t") == {"충돌(다시 불러오기 필요)": 1}  # stale page
+    assert review.progress()["3"]["미검토"] == 0 and review.progress()["5"]["미검토"] == 0
+
+
+def test_issue_output_uses_only_approved_findings_and_confirms(env) -> None:  # step 7
+    import asyncio
+
+    from app.research.issue_output import (
+        IssueOutputRepository,
+        Subtitle,
+        TaskAssignments,
+        TaskDrafts,
+        build_issue_output,
+        gather,
+        render_section_html,
+    )
+    from app.research.reporting import SectionDraft
+    from app.research.review_view import IssueReview
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+    review = IssueReview(env.repo.engine, run_id)
+    assert gather(env.repo.engine, run_id)["facts"] == []  # nothing approved yet
+
+    facts, reactions = review.facts(), review.reactions()
+    review.apply("fact", facts, [{**f, "결정": "승인"} for f in facts], reviewer="t")
+    review.apply("reaction", reactions, [{**r, "결정": "승인"} for r in reactions], reviewer="t")
+    data = gather(env.repo.engine, run_id)
+    assert len(data["facts"]) == len(facts) and len(data["public"]) == 1
+
+    class LLM:
+        async def chat(self, system, user, schema, **kw):
+            if schema is Subtitle:
+                return Subtitle(subtitle="방제 현장 대응")
+            if schema is SectionDraft:
+                if "출처 id는 붙이지 않는다" in system:
+                    return SectionDraft(text="피해 체감에 대한 우려가 나타남.", claim_source_ids=[])
+                return SectionDraft(text="재선충 방제가 진행됨 [S1].", claim_source_ids=["S1"])
+            if schema is TaskDrafts:
+                return TaskDrafts(tasks=[{"id": "K1", "task": "방제 체계 강화", "subtitle": "확산 차단",
+                                          "contents": ["감염목 제거 확대", "피해목 123그루 제거"], "fact_ids": ["F1"],
+                                          "topic_ids": []}])
+            if schema is TaskAssignments:
+                return TaskAssignments(assignments=[{"reaction_id": "R1", "task_id": "K1"}])
+            raise AssertionError(schema)
+
+    out = asyncio.run(build_issue_output(LLM(), data, number=2))
+    assert out["title"] == "이슈 ② 소나무재선충병" and out["subtitle"] == "방제 현장 대응"
+    labels = [p["label"].split(" · ")[1] for p in out["paragraphs"]]
+    assert labels == ["배경·규모", "도정 대응", "현장 여론", "온라인 여론", "종합·과제"] and not out["problems"]
+    texts = {p["label"].split(" · ")[1]: p["text"] for p in out["paragraphs"]}
+    assert texts["도정 대응"].startswith("※") and texts["현장 여론"].startswith("※")  # no dated action, no voices: skipped
+    assert texts["온라인 여론"] == "피해 체감에 대한 우려가 나타남."
+    task = out["tasks"][0]
+    assert task["contents"] == ["감염목 제거 확대"]  # a number not in the facts is dropped
+    assert task["reaction"] == "판단 어려움" and task["basis"]["reactions"] == 1  # one reaction: no direction
+    assert out["source_line"].startswith("자료: ") and "<script>" not in render_section_html(out)
+
+    store = IssueOutputRepository(env.repo.engine)
+    v1 = store.save(run_id, out, editor="t")
+    v2 = store.confirm(run_id, v1, editor="t")
+    assert store.latest(run_id, status="CONFIRMED")["_version"] == v2 == 2
+    from app.research.review_view import month_overview
+
+    month = month_overview(env.repo.engine)["2026-10"]
+    assert [(i["issue"], i["output"]) for i in month] == [("소나무재선충병", "확정")]
+    preview = asyncio.run(build_issue_output(LLM(), gather(env.repo.engine, run_id, include_pending=True)))
+    with pytest.raises(ValueError):
+        store.confirm(run_id, store.save(run_id, preview), editor="t")  # unreviewed findings never become final
