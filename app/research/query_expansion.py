@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -28,6 +29,10 @@ from app.schemas.research import (
 )
 
 QWEN_BASE_URL = "http://localhost:11434"
+QWEN_MODEL = "qwen3:8b"
+# Override per machine without code changes (e.g. a larger model on a 32GB Mac).
+MODEL_ENV = "AIPORG2_QWEN_MODEL"
+BASE_URL_ENV = "AIPORG2_OLLAMA_BASE_URL"
 MAX_ATTEMPTS = 3
 
 
@@ -60,12 +65,14 @@ class QwenQueryExpansionService:
     def __init__(
         self,
         *,
-        model: str = "qwen3:8b",
-        base_url: str = QWEN_BASE_URL,
+        model: str | None = None,
+        base_url: str | None = None,
         transport: _Transport | None = None,
     ) -> None:
-        self.model = model
-        self.base_url = base_url.rstrip("/")
+        # Explicit argument > environment > default. Read at construction so a
+        # .env loaded by the entry point (load_dotenv) is honoured.
+        self.model = model or os.getenv(MODEL_ENV) or QWEN_MODEL
+        self.base_url = (base_url or os.getenv(BASE_URL_ENV) or QWEN_BASE_URL).rstrip("/")
         self.transport = transport or _RequestsTransport()
 
     async def chat(

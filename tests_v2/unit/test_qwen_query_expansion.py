@@ -230,3 +230,26 @@ def test_chat_gives_up_after_retries() -> None:
     with pytest.raises(ConnectionError):
         asyncio.run(service.chat("s", "u", _S))
     assert transport.calls == 3
+
+
+def test_model_and_base_url_default_to_local_qwen(monkeypatch) -> None:
+    monkeypatch.delenv("AIPORG2_QWEN_MODEL", raising=False)
+    monkeypatch.delenv("AIPORG2_OLLAMA_BASE_URL", raising=False)
+    service = QwenQueryExpansionService()
+    assert service.model == "qwen3:8b"
+    assert service.base_url == "http://localhost:11434"
+
+
+def test_model_and_base_url_read_from_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AIPORG2_QWEN_MODEL", "qwen3:30b-a3b")
+    monkeypatch.setenv("AIPORG2_OLLAMA_BASE_URL", "http://127.0.0.1:11434/")
+    service = QwenQueryExpansionService()
+    assert service.model == "qwen3:30b-a3b"
+    assert service.base_url == "http://127.0.0.1:11434"
+
+
+def test_explicit_arguments_override_environment(monkeypatch) -> None:
+    monkeypatch.setenv("AIPORG2_QWEN_MODEL", "qwen3:30b-a3b")
+    service = QwenQueryExpansionService(model="qwen3:14b", base_url="http://host:1")
+    assert service.model == "qwen3:14b"
+    assert service.base_url == "http://host:1"
