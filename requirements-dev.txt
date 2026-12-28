@@ -5,3 +5,5 @@ alembic>=1.13
 pydantic>=2.6
 streamlit>=1.37
 python-dotenv>=1.0
+# FastAPI TestClient(starlette.testclient)가 최신 starlette에서 httpx2를 요구함(2026-12-28 맥미니 설치에서 확인)
+httpx2

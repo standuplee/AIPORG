@@ -10,6 +10,13 @@
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
 
+## 로컬 Qwen 모델 설정 (2026-12-28, 맥미니 M6·32GB 이전)
+
+- 조사 엔진의 모든 LLM 호출은 `QwenQueryExpansionService` 하나를 거친다(api·pipeline·events·reporting·runner·Streamlit 검수 화면 7곳). 모델과 Ollama 주소를 환경변수로 바꿀 수 있게 했다: `AIPORG2_QWEN_MODEL`(기본 `qwen3:8b`), `AIPORG2_OLLAMA_BASE_URL`(기본 `http://localhost:11434`). 우선순위는 생성자 인자 > 환경변수 > 기본값. 호출 지점·스키마·프롬프트는 바꾸지 않았다. `RecordingLLM`의 `model_id`에 실제 모델명이 기록되므로 모델을 바꾼 실행은 이전 결과와 섞어 비교하지 않는다(명세 §14 성능·정확도 비교는 별도 측정 필요).
+- 변경: `app/research/query_expansion.py`, `tests_v2/unit/test_qwen_query_expansion.py`(기본값·환경변수·인자 우선 3건 추가), `.env.example`.
+- 맥미니 설치: Python 3.15 가상환경에서는 scipy·scikit-learn 빌드가 실패하므로 3.12로 만든다. `requirements.txt`의 `lxml==6.1.1`이 `trafilatura==2.3.1`(lxml>=6.1.3 요구)과 충돌해 `lxml>=6.1.3,<7`로 완화했다. 최신 starlette의 TestClient가 `httpx2`를 요구해 `requirements-dev.txt`에 추가했다(fastapi는 `>=0.115`로만 지정돼 있어 설치 시점마다 starlette 버전이 달라짐).
+- 검증: 미실행. 맥미니에 `.venv`와 `.env`가 아직 없고, Claude 작업 환경에서는 의존성 설치·Ollama 접속이 불가해 `py_compile`만 확인했다. 다음 행동: 맥미니에서 `.venv` 설치 → `.env` 복사 후 `AIPORG2_QWEN_MODEL` 지정 → `./.venv/bin/python -m pytest tests_v2/unit/test_qwen_query_expansion.py -q` → 전체 테스트 → 통과 시 커밋·푸시.
+
 ## 기준 변경: 구현 명세서 v1.0 (2026-11-29, 사용자 결정)
 
 구현 기준은 [AIPORG 개발 에이전트 구현 명세서](docs/superpowers/specs/2026-11-29-aiporg-implementation-spec.md)다. 명세서와 충돌하는 이전 결정은 아래와 같이 명세서 기준으로 대체한다. 명세서 §19에 따라 사용자 데이터 삭제·전면 재작성은 하지 않고 기존 기능은 adapter로 연결한다.
