@@ -6,7 +6,12 @@ Reads and writes the research tables in the AIPORG database (DATABASE_URL, defau
 
 import json
 import os
+import shlex
+import subprocess
 import sys
+import time
+from collections import Counter
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -22,21 +27,28 @@ from app.research.review_view import (  # noqa: E402
     month_groups,
     month_overview,
     runs,
+    supplement_links,
     theme_preview,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 st.set_page_config(page_title="AIPORG 이슈 검수", layout="wide")
 DECISIONS = ["미검토", "승인", "제외", "보류"]
 
 
 @st.cache_resource
-def engine():
+def repository():
     from dotenv import load_dotenv
 
     from app.research.pipeline import _repository
 
     load_dotenv()
-    return _repository().engine
+    return _repository()
+
+
+def engine():
+    return repository().engine
 
 
 def reviewer() -> str:
@@ -107,6 +119,82 @@ def step_collection(review: IssueReview) -> None:
         shown = docs[((docs["채널"] == channel) | (channel == "전체")) & ((docs["판정"] == verdict) | (verdict == "전체"))]
         st.dataframe(shown, hide_index=True, use_container_width=True,
                      column_config={"링크": st.column_config.LinkColumn("링크", display_text="열기")})
+    supplement_panel(review)
+
+
+def supplement_panel(review: IssueReview) -> None:
+    """Supplement material for short channels: open searches in the browser, import what was found, rerun."""
+
+    from app.research.imports import batch_id_for, import_into_run, parse_batch
+
+    run_id = review.run_id
+    st.subheader("보완 자료 가져오기")
+    st.caption("이 화면을 Claude 앱 내장 브라우저에서 열면 아래 검색이 같은 브라우저 새 탭으로 열려 X 로그인을 그대로 씁니다"
+               "(로그인은 처음 한 번 직접). 찾은 글은 import 형식(JSONL)으로 정리해 아래에 올립니다.")
+    waiting = review.supplements()
+    if waiting:
+        st.dataframe(pd.DataFrame(waiting), hide_index=True, use_container_width=True)
+    term = st.text_input("검색어", value=review.issue["issue"], key=f"sup_term_{run_id}")
+    links = supplement_links(term, date.fromisoformat(review.issue["start_date"]),
+                             date.fromisoformat(review.issue["end_date"]))
+    st.dataframe(pd.DataFrame(links), hide_index=True, use_container_width=True,
+                 column_config={"url": st.column_config.LinkColumn("열기", display_text="열기")})
+    upload = st.file_uploader("수집 자료 (JSONL·JSON, 필수: platform·content_type·captured_at·collection_method·"
+                              "external_id/url·text/title)", type=["jsonl", "json"], key=f"sup_file_{run_id}")
+    if upload is not None and st.button("이 실행에 가져오기", key=f"sup_import_{run_id}"):
+        text = upload.getvalue().decode("utf-8")
+        try:
+            rows = parse_batch(text)
+            results = import_into_run(repository(), run_id, rows, batch_id=batch_id_for(run_id, Path(upload.name).stem, text),
+                                      source=f"upload:{upload.name}")
+        except (ValueError, KeyError) as exc:  # bad JSON, or a batch id that belongs to another run
+            st.error(f"가져오지 못함: {exc}")
+        else:
+            counts = Counter(r["status"] for r in results)
+            st.session_state["flash"] = f"{upload.name}: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+            st.rerun()
+    job_panel(review)
+
+
+def _job_dir(review: IssueReview) -> Path:
+    return Path(review.config["out_dir"]) / "jobs"
+
+
+def _running(pid_file: Path) -> bool:
+    try:
+        os.kill(int(pid_file.read_text()), 0)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def job_panel(review: IssueReview) -> None:
+    """Background run of `retry` (clears answered supplement requests) then the reaction rerun; log shown here."""
+
+    run_id = review.run_id
+    jobs = _job_dir(review)
+    logs = sorted(jobs.glob(f"rerun-{run_id[:8]}-*.log")) if jobs.exists() else []
+    pid_file = jobs / f"rerun-{run_id[:8]}.pid"
+    running = pid_file.exists() and _running(pid_file)
+    st.markdown("**가져온 뒤 다시 분석** — 보완 요청 확인(retry) → 반응 다시 분석(rerun reaction_candidates)")
+    if st.button("다시 분석 시작", key=f"job_{run_id}", disabled=running):
+        jobs.mkdir(parents=True, exist_ok=True)
+        py = shlex.quote(sys.executable)
+        cmd = (f"{py} -m app.research.pipeline retry --run-id {run_id} && "
+               f"{py} -m app.research.pipeline rerun --run-id {run_id} --stage reaction_candidates")
+        log = jobs / f"rerun-{run_id[:8]}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+        with log.open("w", encoding="utf-8") as out:
+            proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        pid_file.write_text(str(proc.pid))
+        st.session_state["flash"] = f"다시 분석을 시작함 (로그 {log})"
+        st.rerun()
+    if running:
+        st.info("다시 분석 중 — 새로고침하면 로그가 갱신됨")
+    if logs:
+        tail = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+        st.caption(f"최근 로그: {logs[-1]}")
+        st.code("\n".join(tail) or "(아직 출력 없음)", language=None)
 
 
 def step_facts(review: IssueReview) -> None:

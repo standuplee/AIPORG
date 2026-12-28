@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import quote
 
 from sqlalchemy import Engine, select
 
@@ -111,6 +112,35 @@ def documents(engine: Engine, ids: list[str]) -> dict[str, dict[str, Any]]:
                 "type": d.type} for i, d in docs.items()}
 
 
+COMMUNITY_SITES = (("클리앙", "clien.net"), ("에펨코리아", "fmkorea.com"), ("루리웹", "ruliweb.com"),
+                   ("더쿠", "theqoo.net"))
+
+
+def supplement_links(term: str, start: date, end: date) -> list[dict[str, str]]:
+    """Search pages to open in a logged-in browser for channels the APIs barely reach (X, cafes, communities).
+
+    X and Google take the period as operators (``until``/``before`` are exclusive, so end + 1 day); the cafe and
+    dcinside searches have no date operator, so their posts are judged by date after import.
+    """
+
+    q = " ".join(term.split())
+    if not q:
+        return []
+    until = (end + timedelta(days=1)).isoformat()
+    x = quote(f'"{q}" since:{start.isoformat()} until:{until}')
+    links = [
+        {"채널": "X", "검색": "X 최신순", "url": f"https://x.com/search?q={x}&f=live"},
+        {"채널": "X", "검색": "X 인기순", "url": f"https://x.com/search?q={x}&f=top"},
+        {"채널": "CAFE", "검색": "다음 카페", "url": f"https://search.daum.net/search?w=cafe&q={quote(q)}"},
+        {"채널": "CAFE", "검색": "네이버 카페", "url": f"https://section.cafe.naver.com/ca-fe/home/search/articles?q={quote(q)}"},
+        {"채널": "COMMUNITY", "검색": "디시인사이드", "url": f"https://search.dcinside.com/post/q/{quote(q)}"},
+    ]
+    for name, site in COMMUNITY_SITES:
+        g = quote(f"site:{site} {q} after:{start.isoformat()} before:{until}")
+        links.append({"채널": "COMMUNITY", "검색": name, "url": f"https://www.google.com/search?q={g}"})
+    return links
+
+
 class IssueReview:
     def __init__(self, engine: Engine, run_id: str) -> None:
         from app.orchestration.repository import TaskRepository
@@ -124,6 +154,17 @@ class IssueReview:
         self.config = self.tasks.run_config(run_id)
         self.issue = self.config["issue"]
         self.issue_id = self.collection.issue_id(run_id, self.issue["issue"])
+
+    def supplements(self) -> list[dict[str, Any]]:
+        """Channels the run asked to supplement (browser_supplement tasks) and how much was imported for each."""
+
+        from app.research.imports import ImportRepository
+
+        imports = ImportRepository(self.engine)
+        return [{"채널": t["scope_key"], "상태": "완료" if t["status"] == "COMPLETED" else
+                 ("자료 대기" if t["status"] == "WAITING_USER" else t["status"]),
+                 "가져온 자료": imports.accepted_count(self.run_id, t["scope_key"]), "사유": t["error"] or ""}
+                for t in self.tasks.tasks(self.run_id) if t["stage"] == "browser_supplement"]
 
     # ---- step 1
     def plan(self) -> dict[str, Any]:

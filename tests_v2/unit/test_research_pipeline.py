@@ -604,3 +604,44 @@ def test_runs_of_one_report_issue_are_merged_without_double_counting(env) -> Non
                                     env.out, max_questions=1, with_community=False, explore=ONE_ROUND)
     with pytest.raises(ValueError):
         MetricsService(env.repo.engine).compute_runs([a, late], provisional=True, store=False, name="SOC 확충")
+
+
+def test_supplement_panel_data_links_upload_and_status(env) -> None:  # issue_review.py 2단계 '보완 자료 가져오기'
+    import json
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.research.imports import batch_id_for, import_into_run, parse_batch
+    from app.research.review_view import IssueReview, supplement_links
+
+    links = supplement_links("  서산 공항 ", date(2026, 11, 1), date(2026, 12, 25))
+    x = parse_qs(urlsplit(links[0]["url"]).query)
+    assert x["q"] == ['"서산 공항" since:2026-11-01 until:2026-12-26'] and x["f"] == ["live"]  # until is exclusive
+    google = [link for link in links if "google.com" in link["url"]]
+    assert {link["채널"] for link in links} == {"X", "CAFE", "COMMUNITY"} and len(google) == 4
+    assert parse_qs(urlsplit(google[0]["url"]).query)["q"] == ["site:clien.net 서산 공항 after:2026-11-01 before:2026-12-26"]
+    assert supplement_links("   ", date(2026, 11, 1), date(2026, 12, 25)) == []
+
+    row = {"platform": "cafe", "content_type": "post", "url": "https://cafe.naver.com/taean/7",
+           "text": "재선충 모두베기 신청 안내", "captured_at": "2026-10-20T10:00:00+09:00",
+           "published_at": "2026-10-19T09:00:00+09:00", "collection_method": "browser"}
+    text = json.dumps(row, ensure_ascii=False) + "\n"
+    assert parse_batch(text) == parse_batch(json.dumps([row], ensure_ascii=False)) == [row]
+    assert parse_batch("  \n") == []
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+    review = IssueReview(env.repo.engine, run_id)
+    before = {s["채널"]: s for s in review.supplements()}
+    assert before["CAFE"]["상태"] == "자료 대기" and before["CAFE"]["가져온 자료"] == 0 and before["CAFE"]["사유"]
+
+    batch = batch_id_for(run_id, "cafe_upload", text)
+    assert batch == batch_id_for(run_id, "cafe_upload", text) != batch_id_for("other", "cafe_upload", text)
+    first = import_into_run(env.repo, run_id, parse_batch(text), batch_id=batch, source="upload:cafe_upload.jsonl")
+    again = import_into_run(env.repo, run_id, parse_batch(text), batch_id=batch, source="upload:cafe_upload.jsonl")
+    assert [r["status"] for r in again] == ["duplicate"] and first[0]["status"] != "duplicate"
+    assert {s["채널"]: s for s in review.supplements()}["CAFE"]["가져온 자료"] == 1
+
+    env.repo.requeue(run_id, [TaskStatus.WAITING_USER])
+    env.worker(community=None).run_until_idle()
+    assert {s["채널"]: s["상태"] for s in review.supplements()}["CAFE"] == "완료"

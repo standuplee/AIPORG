@@ -396,7 +396,13 @@ def youtube_csv_items(videos_csv: Path, comments_csv: Path, *, captured_at: date
 def read_batch(path: Path) -> list[dict[str, Any]]:
     """JSONL (one row per line) or a JSON list / {"items": [...]}."""
 
-    text = Path(path).read_text(encoding="utf-8").strip()
+    return parse_batch(Path(path).read_text(encoding="utf-8"))
+
+
+def parse_batch(text: str) -> list[dict[str, Any]]:
+    """The same formats as ``read_batch`` from text (e.g. a file uploaded on the review screen)."""
+
+    text = text.strip()
     if not text:
         return []
     if text.startswith("["):
@@ -472,10 +478,16 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.command == "asset":
         print(AssetStore(repo.engine, Path(cfg["out_dir"]) / "assets").add(args.file))
         return
-    batch_id = args.batch_id or f"{args.file.stem}-{cache_key(run=args.run_id, file=args.file.read_text(encoding='utf-8'))[:12]}"
+    batch_id = args.batch_id or batch_id_for(args.run_id, args.file.stem, args.file.read_text(encoding="utf-8"))
     results = import_into_run(repo, args.run_id, read_batch(args.file), batch_id=batch_id, source=str(args.file),
                               purpose=args.purpose)
     print_import_summary(batch_id, results)
+
+
+def batch_id_for(run_id: str, stem: str, text: str) -> str:
+    """Default batch id: the same file sent to the same run again is the same batch (duplicates)."""
+
+    return f"{stem}-{cache_key(run=run_id, file=text)[:12]}"
 
 
 def import_into_run(repo: Any, run_id: str, rows: list[dict[str, Any]], *, batch_id: str, source: str,

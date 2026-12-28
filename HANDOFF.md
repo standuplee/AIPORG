@@ -10,6 +10,14 @@
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
 
+## 검수 화면 '보완 자료 가져오기' (2026-12-28, 맥 전체 테스트 통과)
+
+- 사용자 결정: X·카페·커뮤니티 보완은 검수 화면(Streamlit)을 Claude 앱 내장 브라우저에서 열어 한 곳에서 이어서 한다(X 로그인은 내장 브라우저에서 사용자가 처음 한 번 직접).
+- `issue_review.py` 2단계 아래 `supplement_panel`: 보완 요청 현황(`IssueReview.supplements()` — browser_supplement 작업별 상태·가져온 자료 수·사유), 검색어(기본 이슈명) → `review_view.supplement_links`(X 최신·인기 `since/until`, 다음·네이버 카페, 디시, 클리앙·펨코·루리웹·더쿠는 구글 `site: after: before:`; 끝 날짜+1일), JSONL·JSON 업로드 → `imports.parse_batch` + `import_into_run`(배치 id는 CLI와 같은 `batch_id_for`, 같은 파일 재전송은 duplicate).
+- `job_panel`: '다시 분석 시작' 버튼이 `retry` → `rerun --stage reaction_candidates`를 백그라운드(`out_dir/jobs/rerun-<id8>-<시각>.log`, pid 파일로 실행 중 표시)로 돌리고 최근 로그 30줄 표시.
+- `engine()`은 캐시된 `repository()`에서 가져옴. `imports.read_batch`는 `parse_batch`를 씀(동작 동일).
+- 테스트: `test_supplement_panel_data_links_upload_and_status`. 확인할 것: 내장 브라우저가 맥의 `localhost:8503`을 여는지.
+
 ## 묶은 이슈: 여러 실행 → 보고서 한 이슈 (2026-12-28, 사용자 결정, 맥 전체 테스트 통과)
 
 - 결정(사용자): SOC 확충처럼 여러 사업이 묶인 이슈는 사업별 run으로 수집하고 보고서에서는 한 이슈로 합친다. 이슈명은 짧은 고유 표현(여론 질의·관련성 판정이 이슈명을 그대로 쓰기 때문, 아래 유튜브 항목의 주의 참고).
