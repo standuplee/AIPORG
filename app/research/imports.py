@@ -467,21 +467,32 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"{len(rows)} rows → {args.out}")
         return
 
-    from app.research.collect import CollectionRepository
-
     repo = _repository()
     cfg = repo.run_config(args.run_id)
     if args.command == "asset":
         print(AssetStore(repo.engine, Path(cfg["out_dir"]) / "assets").add(args.file))
         return
-    issue = cfg["issue"]
-    collection = CollectionRepository(repo.engine)
-    with repo.engine.begin() as conn:
-        issue_id = collection.ensure_issue_on(conn, args.run_id, issue["issue"])
     batch_id = args.batch_id or f"{args.file.stem}-{cache_key(run=args.run_id, file=args.file.read_text(encoding='utf-8'))[:12]}"
-    results = ImportRepository(repo.engine).import_batch(
-        args.run_id, issue_id, batch_id, read_batch(args.file), purpose=args.purpose,
-        start=date.fromisoformat(issue["start_date"]), end=date.fromisoformat(issue["end_date"]), source=str(args.file))
+    results = import_into_run(repo, args.run_id, read_batch(args.file), batch_id=batch_id, source=str(args.file),
+                              purpose=args.purpose)
+    print_import_summary(batch_id, results)
+
+
+def import_into_run(repo: Any, run_id: str, rows: list[dict[str, Any]], *, batch_id: str, source: str,
+                    purpose: str = "OPINION_CORPUS") -> list[dict[str, Any]]:
+    """Import ``rows`` as one batch into the run's issue, judged against the run's period."""
+
+    from app.research.collect import CollectionRepository
+
+    issue = repo.run_config(run_id)["issue"]
+    with repo.engine.begin() as conn:
+        issue_id = CollectionRepository(repo.engine).ensure_issue_on(conn, run_id, issue["issue"])
+    return ImportRepository(repo.engine).import_batch(
+        run_id, issue_id, batch_id, rows, purpose=purpose,
+        start=date.fromisoformat(issue["start_date"]), end=date.fromisoformat(issue["end_date"]), source=source)
+
+
+def print_import_summary(batch_id: str, results: list[dict[str, Any]]) -> None:
     summary: dict[str, int] = {}
     for r in results:
         label = r["status"] + ("(merged)" if r.get("merged") else "")
