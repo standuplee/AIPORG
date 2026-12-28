@@ -17,6 +17,8 @@ monthly report uses. A later review change makes the output stale (input hash di
 
 from __future__ import annotations
 
+import hashlib
+
 import json
 import re
 from collections import Counter, defaultdict
@@ -118,8 +120,8 @@ class TaskAssignments(SchemaBase):
 
 
 # ------------------------------------------------------------------ inputs
-def gather(engine: Engine, run_id: str, *, include_pending: bool = False) -> dict[str, Any]:
-    """Approved facts, topics and reactions of one issue run (pending too for a preview)."""
+def _material(engine: Engine, run_id: str, *, include_pending: bool) -> dict[str, Any]:
+    """Approved (and, for a preview, pending) facts, topics and reactions of one run, not yet numbered."""
 
     from app.research.review_view import IssueReview, documents
 
@@ -133,29 +135,94 @@ def gather(engine: Engine, run_id: str, *, include_pending: bool = False) -> dic
         return [{**info[e["document_id"]], "press": press_name(info[e["document_id"]]["url"])}
                 for e in row["evidence"] if e["document_id"] in info]
 
-    facts = [{"id": f"F{n}", "date": r["payload"].get("date"), "period": r["payload"].get("period") or "UNKNOWN",
+    project = review.issue["issue"]
+    facts = [{"date": r["payload"].get("date"), "period": r["payload"].get("period") or "UNKNOWN",
               "text": r["payload"].get("event") or r["payload"].get("fact"), "sources": sources(r),
               "category": r["payload"].get("category") or ("action" if r["payload"]["type"] == "timeline" else "summary"),
-              "actor": r["payload"].get("actor"), "outlets": r["payload"].get("outlets", 1)}
-             for n, r in enumerate(sorted(rows["fact"], key=lambda r: (r["payload"].get("date") is None,
-                                                                         r["payload"].get("date") or "")), 1)]
-    facts = [f for f in facts if f["period"] != "AFTER_PERIOD"]
-    topics = [{"id": f"T{n}", "topic": r["payload"]["topic"], "summary": r["payload"]["summary"],
-               "documents": len({s["url"] for s in sources(r)})} for n, r in enumerate(rows["topic"], 1)]
+              "actor": r["payload"].get("actor"), "outlets": r["payload"].get("outlets", 1), "project": project}
+             for r in rows["fact"]]
+    topics = [{"topic": r["payload"]["topic"], "summary": r["payload"]["summary"], "sources": sources(r),
+               "project": project} for r in rows["topic"]]
+    reactions = [{"quote": r["payload"]["quote"], "channel": r["payload"]["channel"], "project": project,
+                  **(r["payload"].get("label") or {})} for r in rows["reaction"]]
+    fingerprint = cache_key(rows={k: sorted((r["id"], r["version"], r["status"]) for r in v) for k, v in rows.items()})
+    return {"issue": review.issue, "facts": facts, "topics": topics, "reactions": reactions, "input_hash": fingerprint}
+
+
+def _assemble(material: list[dict[str, Any]], issue: dict[str, Any], metrics: dict[str, Any], *, run_id: str,
+              include_pending: bool, input_hash: str) -> dict[str, Any]:
+    facts = sorted((f for m in material for f in m["facts"]), key=lambda f: (f["date"] is None, f["date"] or ""))
+    if len(material) > 1:  # the same fact found by two projects' runs is one fact with both sources
+        unique: dict[tuple[str, Optional[str]], dict[str, Any]] = {}
+        for f in facts:
+            key = (re.sub(r"\s+", "", f["text"] or ""), f["date"])
+            if key in unique:
+                known = {s["url"] for s in unique[key]["sources"]}
+                unique[key]["sources"] += [s for s in f["sources"] if s["url"] not in known]
+            else:
+                unique[key] = {**f, "sources": list(f["sources"])}
+        facts = list(unique.values())
+    facts = [{"id": f"F{n}", **f} for n, f in enumerate(facts, 1) if f["period"] != "AFTER_PERIOD"]
+    merged_topics: dict[str, dict[str, Any]] = {}
+    for t in (t for m in material for t in m["topics"]):  # the same topic in two projects is one topic
+        row = merged_topics.setdefault(t["topic"], {"topic": t["topic"], "summary": t["summary"], "urls": set()})
+        row["urls"] |= {s["url"] for s in t["sources"]}
+    topics = [{"id": f"T{n}", "topic": t["topic"], "summary": t["summary"], "documents": len(t["urls"])}
+              for n, t in enumerate(merged_topics.values(), 1)]
     top = max((t["documents"] for t in topics), default=0)
     for t in topics:
         t["stars"] = max(1, min(5, -(-5 * t["documents"] // top))) if top and t["documents"] else None
-    reactions = [{"id": f"R{n}", "quote": r["payload"]["quote"], "channel": r["payload"]["channel"],
-                  **(r["payload"].get("label") or {})} for n, r in enumerate(rows["reaction"], 1)]
+    seen, reactions = set(), []
+    for r in (r for m in material for r in m["reactions"]):
+        key = (r["quote"], r["channel"])
+        if len(material) > 1 and key in seen:
+            continue
+        seen.add(key)
+        reactions.append(r)
+    reactions = [{"id": f"R{n}", **r} for n, r in enumerate(reactions, 1)]
     public = [r for r in reactions if r.get("author_type") == "public"]
     stakeholders = [r for r in reactions if r.get("author_type") not in (None, "public", "unknown")]
+    return {"run_id": run_id, "issue": issue, "facts": facts, "topics": topics, "public": public,
+            "stakeholders": stakeholders, "metrics": metrics, "input_hash": input_hash,
+            "include_pending": include_pending}
+
+
+def gather(engine: Engine, run_id: str, *, include_pending: bool = False) -> dict[str, Any]:
+    """Approved facts, topics and reactions of one issue run (pending too for a preview)."""
+
     from app.research.metrics import MetricsService
 
+    material = _material(engine, run_id, include_pending=include_pending)
     metrics = MetricsService(engine).compute(run_id, provisional=include_pending, store=False)
-    fingerprint = cache_key(rows={k: sorted((r["id"], r["version"], r["status"]) for r in v) for k, v in rows.items()})
-    return {"run_id": run_id, "issue": review.issue, "facts": facts, "topics": topics, "public": public,
-            "stakeholders": stakeholders, "metrics": metrics,
-            "input_hash": fingerprint, "include_pending": include_pending}
+    return _assemble([material], material["issue"], metrics, run_id=run_id, include_pending=include_pending,
+                     input_hash=material["input_hash"])
+
+
+def group_key(name: str) -> str:
+    """Storage key of a group's issue output (research_issue_outputs.run_id, 32 characters)."""
+
+    return "g" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:31]
+
+
+def gather_group(engine: Engine, run_ids: list[str], name: str, *, include_pending: bool = False) -> dict[str, Any]:
+    """Several issue runs reported as one issue (e.g. SOC 확충 = one run per project).
+
+    Facts keep the project they came from (``project``) and are numbered together by date; topics of the
+    same name are one topic over the union of their documents; a quote found by two runs is one reaction;
+    metrics count a shared document once (``MetricsService.compute_runs``)."""
+
+    from app.research.metrics import MetricsService
+
+    if len(set(run_ids)) < 2:
+        raise ValueError("a group needs at least two different runs")
+    material = [_material(engine, r, include_pending=include_pending) for r in dict.fromkeys(run_ids)]
+    members = [m["issue"]["issue"] for m in material]
+    issue = {**material[0]["issue"], "issue": name, "members": members}
+    metrics = MetricsService(engine).compute_runs(list(dict.fromkeys(run_ids)), provisional=include_pending,
+                                                  store=False, name=name)
+    fingerprint = cache_key(name=name, members=[(r, m["input_hash"]) for r, m in zip(dict.fromkeys(run_ids), material)])
+    return _assemble(material, issue, metrics, run_id=group_key(name), include_pending=include_pending,
+                     input_hash=fingerprint)
 
 
 # ------------------------------------------------------------------ build
@@ -174,7 +241,9 @@ async def build_issue_output(llm, data: dict[str, Any], *, number: int = 1, cach
                 sources[key] = {**s, "id": f"S{len(sources) + 1}"}
             f["source_ids"].append(sources[key]["id"])
     source_ids = [s["id"] for s in sources.values()]
-    brief = [{"id": f["id"], "date": f["date"], "period": f["period"], "text": f["text"][:160],
+    grouped = bool(issue.get("members"))  # several projects reported as one issue: say which project a fact is about
+    brief = [{"id": f["id"], "date": f["date"], "period": f["period"],
+              "text": (f"[{f['project']}] " if grouped and f.get("project") else "") + f["text"][:160],
               "category": f["category"], "actor": f["actor"], "source_ids": f["source_ids"][:3]} for f in facts]
 
     subtitle = await writer._ask(STYLE + "이슈 제목 뒤에 붙일 부제를 15자 안팎 명사구로 쓴다(예: 'AI 기반 농업혁신 현장 실증'). "

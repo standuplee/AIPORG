@@ -80,8 +80,20 @@ def runs(engine: Engine) -> list[dict[str, Any]]:
         issue = cfg.get("issue") or {}
         out.append({"run_id": r["id"], "issue": issue.get("issue", "?"), "start": issue.get("start_date"),
                     "end": issue.get("end_date"), "created": _day(r["created_at_ms"]),
-                    "version": cfg.get("pipeline_version")})
+                    "version": cfg.get("pipeline_version"), "group": cfg.get("group")})
     return out
+
+
+def month_groups(engine: Engine) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Month → group name → its member runs (the latest run of each member issue), for issues reported together."""
+
+    groups: dict[str, dict[str, dict[str, dict[str, Any]]]] = defaultdict(lambda: defaultdict(dict))
+    for run in runs(engine):  # newest first
+        if not run.get("group") or not run["start"] or run["version"] is None:
+            continue
+        members = groups[run["start"][:7]][run["group"]]
+        members.setdefault(run["issue"], run)
+    return {m: {g: list(v.values()) for g, v in gs.items()} for m, gs in sorted(groups.items(), reverse=True)}
 
 
 def documents(engine: Engine, ids: list[str]) -> dict[str, dict[str, Any]]:

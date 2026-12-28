@@ -531,3 +531,76 @@ def test_issue_output_uses_only_approved_findings_and_confirms(env) -> None:  # 
     preview = asyncio.run(build_issue_output(LLM(), gather(env.repo.engine, run_id, include_pending=True)))
     with pytest.raises(ValueError):
         store.confirm(run_id, store.save(run_id, preview), editor="t")  # unreviewed findings never become final
+
+
+def test_runs_of_one_report_issue_are_merged_without_double_counting(env) -> None:  # 묶은 이슈 (SOC = 사업별 실행)
+    import asyncio
+
+    from app.research.issue_output import (
+        IssueOutputRepository,
+        Subtitle,
+        TaskAssignments,
+        TaskDrafts,
+        build_issue_output,
+        gather,
+        gather_group,
+        group_key,
+    )
+    from app.research.metrics import MetricsService
+    from app.research.reporting import SectionDraft
+    from app.research.review_view import IssueReview, month_groups
+
+    other = ISSUE.model_copy(update={"issue": "충청내륙철도"})
+    a = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                 explore=ONE_ROUND, group="SOC 확충")
+    b = pipeline.start_issue_run(env.repo, other, "rail", env.out, max_questions=1, with_community=False,
+                                 explore=ONE_ROUND, group="SOC 확충")
+    env.worker(community=None).run_until_idle()
+    for run_id in (a, b):
+        review = IssueReview(env.repo.engine, run_id)
+        facts, reactions = review.facts(), review.reactions()
+        review.apply("fact", facts, [{**f, "결정": "승인"} for f in facts], reviewer="t")
+        review.apply("reaction", reactions, [{**r, "결정": "승인"} for r in reactions], reviewer="t")
+
+    single = gather(env.repo.engine, a)
+    data = gather_group(env.repo.engine, [a, b], "SOC 확충")
+    assert data["issue"]["issue"] == "SOC 확충" and data["issue"]["members"] == ["소나무재선충병", "충청내륙철도"]
+    # both fake runs found the same documents, facts and quote: each counts once
+    assert len(data["facts"]) == len(single["facts"]) and len(data["public"]) == len(single["public"]) == 1
+    assert data["metrics"]["total_posts"] == single["metrics"]["total_posts"]
+    assert data["metrics"]["members"] == ["소나무재선충병", "충청내륙철도"]
+    assert data["run_id"] == group_key("SOC 확충") and len(group_key("SOC 확충")) == 32
+    with pytest.raises(ValueError):
+        gather_group(env.repo.engine, [a, a], "SOC 확충")  # one run is not a group
+
+    seen = []
+
+    class LLM:
+        async def chat(self, system, user, schema, **kw):
+            seen.append(user)
+            if schema is Subtitle:
+                return Subtitle(subtitle="광역교통망 확충")
+            if schema is SectionDraft:
+                return SectionDraft(text="국가계획 반영이 이어짐.", claim_source_ids=[])
+            if schema is TaskDrafts:
+                return TaskDrafts(tasks=[])
+            if schema is TaskAssignments:
+                return TaskAssignments(assignments=[])
+            raise AssertionError(schema)
+
+    out = asyncio.run(build_issue_output(LLM(), data, number=1))
+    assert out["title"] == "이슈 ① SOC 확충"
+    assert any("[소나무재선충병]" in u for u in seen)  # facts tell the writer which project they belong to
+    store = IssueOutputRepository(env.repo.engine)
+    store.save(group_key("SOC 확충"), out, editor="t")
+    assert store.latest(group_key("SOC 확충"))["issue"] == "SOC 확충" and store.latest(a) is None
+
+    assert {m["issue"] for m in month_groups(env.repo.engine)["2026-10"]["SOC 확충"]} == {"소나무재선충병", "충청내륙철도"}
+    env.repo.set_run_group(b, "")
+    assert [m["issue"] for m in month_groups(env.repo.engine)["2026-10"]["SOC 확충"]] == ["소나무재선충병"]
+    assert env.repo.run_config(b).get("group") is None
+
+    late = pipeline.start_issue_run(env.repo, ISSUE.model_copy(update={"end_date": date(2026, 10, 30)}), "late",
+                                    env.out, max_questions=1, with_community=False, explore=ONE_ROUND)
+    with pytest.raises(ValueError):
+        MetricsService(env.repo.engine).compute_runs([a, late], provisional=True, store=False, name="SOC 확충")

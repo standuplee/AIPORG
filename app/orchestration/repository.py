@@ -220,6 +220,22 @@ class TaskRepository:
             raw = conn.execute(select(research_runs.c.config_json).where(research_runs.c.id == run_id)).scalar_one()
         return json.loads(raw)
 
+    def set_run_group(self, run_id: str, group: Optional[str]) -> None:
+        """Name (or clear) the report issue this run is reported under; recorded as an event."""
+
+        with self._tx() as conn:
+            raw = conn.execute(select(research_runs.c.config_json).where(research_runs.c.id == run_id)).scalar_one()
+            config = json.loads(raw)
+            group = (group or "").strip() or None
+            if config.get("group") == group:
+                return
+            previous = config.pop("group", None)
+            if group:
+                config["group"] = group
+            conn.execute(update(research_runs).where(research_runs.c.id == run_id).values(
+                config_json=canonical_json(config), updated_at_ms=self._clock()))
+            self._event(conn, run_id, None, "info", "run_group_set", {"group": group, "previous": previous})
+
     def tasks(self, run_id: str) -> list[dict[str, Any]]:
         """Task overview for status screens (no payload or result bodies)."""
 

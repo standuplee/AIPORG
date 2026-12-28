@@ -21,6 +21,7 @@ Usage:
     ./.venv/bin/python -m app.research.pipeline resume --run-id <id>
     ./.venv/bin/python -m app.research.pipeline retry  --run-id <id>   # failed / waiting tasks again
     ./.venv/bin/python -m app.research.pipeline status --run-id <id>
+    ./.venv/bin/python -m app.research.pipeline group  --run-id <id> --name "SOC 확충"   # report several runs as one issue
 """
 
 from __future__ import annotations
@@ -101,8 +102,12 @@ def start_issue_run(
     max_questions: Optional[int] = None,
     with_community: bool = True,
     explore: Optional[dict[str, Any]] = None,
+    group: Optional[str] = None,
 ) -> str:
-    """Create a run with only its plan task; the plan stage adds the rest."""
+    """Create a run with only its plan task; the plan stage adds the rest.
+
+    ``group`` names the report issue this run belongs to when one issue is collected as several runs
+    (e.g. SOC 확충 = 보령~대전 고속도로 + 충청내륙철도 + …); see ``issue_output.gather_group``."""
 
     config = {
         "issue": issue.model_dump(mode="json"),
@@ -113,6 +118,8 @@ def start_issue_run(
         "explore": ExploreConfig.from_dict(explore).to_dict(),
         "pipeline_version": PIPELINE_VERSION,
     }
+    if group and group.strip():
+        config["group"] = group.strip()
     run_id = repo.create_run(config)
     repo.enqueue(run_id, PLAN, ISSUE_SCOPE, {})
     return run_id
@@ -750,8 +757,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     start.add_argument("--out", type=Path, default=Path("output/research"))
     start.add_argument("--max-questions", type=int, default=None)
     start.add_argument("--no-community", action="store_true")
+    start.add_argument("--group", help="보고서에서 이 실행을 묶을 이슈 이름 (예: 'SOC 확충')")
     for name in ("resume", "retry", "status"):
         sub.add_parser(name).add_argument("--run-id", required=True)
+    grouping = sub.add_parser("group", help="report this run under a group issue (e.g. 'SOC 확충'); --name '' clears it")
+    grouping.add_argument("--run-id", required=True)
+    grouping.add_argument("--name", required=True)
     rerun = sub.add_parser("rerun", help="run finished stages again, e.g. reactions after new imports")
     rerun.add_argument("--run-id", required=True)
     rerun.add_argument("--stage", choices=sorted(RERUNNABLE), required=True)
@@ -762,7 +773,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.command == "start":
         issue = IssueInput(region=args.region, start_date=args.start, end_date=args.end, issue=args.issue)
         run_id = start_issue_run(repo, issue, args.name, args.out, max_questions=args.max_questions,
-                                 with_community=not args.no_community)
+                                 with_community=not args.no_community, group=args.group)
         print(f"run {run_id} started (resume with: ./.venv/bin/python -m app.research.pipeline resume --run-id {run_id})")
         _drain(repo, run_id)
     elif args.command == "resume":
@@ -774,6 +785,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         count = repo.requeue(args.run_id, [TaskStatus.FAILED_FINAL, TaskStatus.WAITING_USER])
         print(f"{count} task(s) queued again")
         _drain(repo, args.run_id)
+    elif args.command == "group":
+        repo.set_run_group(args.run_id, args.name)
+        print(f"run {args.run_id}: group = {args.name.strip() or '(없음)'}")
     elif args.command == "rerun":
         _check_version(repo, args.run_id)
         stages = RERUNNABLE[args.stage]

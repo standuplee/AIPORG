@@ -19,6 +19,7 @@ from app.research.review_view import (  # noqa: E402
     SENTIMENT_KO,
     STEPS,
     IssueReview,
+    month_groups,
     month_overview,
     runs,
     theme_preview,
@@ -174,23 +175,31 @@ def _llm(run_id: str):
 
 
 def step_output(review: IssueReview) -> None:
+    from app.research.issue_output import gather
+
+    output_panel(review.engine, review.run_id,
+                 lambda include: gather(review.engine, review.run_id, include_pending=include), review.run_id)
+
+
+def output_panel(eng, key: str, current_of, llm_run_id: str, prefix: str = "") -> None:
+    """Issue output of one run, or of a group of runs (``key`` = run id or ``group_key``)."""
+
     import asyncio
 
     from app.research.issue_output import (
         IssueOutputRepository,
         build_issue_output,
-        gather,
         render_section_html,
     )
     from app.research.reporting import numbers_in, verify_text
     from app.research.pipeline import _repository
 
-    store = IssueOutputRepository(review.engine)
-    latest = store.latest(review.run_id)
-    current = gather(review.engine, review.run_id)
+    store = IssueOutputRepository(eng)
+    latest = store.latest(key)
+    current = current_of(False)
     c1, c2, c3 = st.columns([2, 1, 1])
-    include = c2.toggle("검수 전 항목 포함(미리보기)", value=False, help="미리보기는 확정할 수 없음")
-    number = c3.number_input("이슈 번호", 1, 8, int(latest["number"]) if latest else 1)
+    include = c2.toggle("검수 전 항목 포함(미리보기)", value=False, help="미리보기는 확정할 수 없음", key=f"{prefix}include")
+    number = c3.number_input("이슈 번호", 1, 8, int(latest["number"]) if latest else 1, key=f"{prefix}number")
     if latest:
         state = {"CONFIRMED": "확정", "DRAFT": "초안"}[latest["_status"]]
         stale = latest["_input_hash"] != current["input_hash"] and not latest.get("include_pending")
@@ -198,11 +207,11 @@ def step_output(review: IssueReview) -> None:
     else:
         c1.markdown("아직 생성하지 않음")
     st.caption(f"승인한 재료: 사실 {len(current['facts'])}건 · 논점 {len(current['topics'])}건 · 시민 반응 {len(current['public'])}건")
-    if st.button("이슈 결과물 생성", type="primary" if not latest else "secondary"):
+    if st.button("이슈 결과물 생성", type="primary" if not latest else "secondary", key=f"{prefix}generate"):
         with st.spinner("Qwen이 문단과 과제를 쓰는 중 (몇 분 걸릴 수 있음)…"):
-            data = gather(review.engine, review.run_id, include_pending=include)
-            out = asyncio.run(build_issue_output(_llm(review.run_id), data, number=int(number), cache=_repository()))
-        store.save(review.run_id, out, editor=reviewer())
+            data = current_of(include)
+            out = asyncio.run(build_issue_output(_llm(llm_run_id), data, number=int(number), cache=_repository()))
+        store.save(key, out, editor=reviewer())
         st.session_state["flash"] = "생성함" + (f" — 검증 실패 {len(out['problems'])}건" if out["problems"] else "")
         st.rerun()
     if not latest:
@@ -212,17 +221,17 @@ def step_output(review: IssueReview) -> None:
         st.error("검증 실패: " + " / ".join(out["problems"]))
     if out.get("include_pending"):
         st.warning("검수 전 항목이 포함된 미리보기라 확정할 수 없음")
-    with st.form("edit_output"):
+    with st.form(f"{prefix}edit_output"):
         subtitle = st.text_input(f"{out['title']} – 부제", out["subtitle"])
         texts = []
         for i, p in enumerate(out["paragraphs"]):
-            texts.append(st.text_area(f"{p['label']} · 재료: {p['basis']}", p["text"], height=150, key=f"p{i}"))
+            texts.append(st.text_area(f"{p['label']} · 재료: {p['basis']}", p["text"], height=150, key=f"{prefix}p{i}"))
         tasks = st.data_editor(pd.DataFrame([{
             "핵심 과제": t["task"], "목적": t["subtitle"], "주요 내용": "\n".join(t["contents"]),
             "추진 현황": "\n".join(t["status"]), "관심도": "★" * (t["stars"] or 0), "온라인 반응": t["reaction"]
             + (f" ({t['reaction_note']})" if t.get("reaction_note") else ""),
             "근거": f"논점 문서 {t['basis']['topic_documents']} · 반응 {t['basis']['reactions']}"} for t in out["tasks"]]),
-            hide_index=True, use_container_width=True, disabled=["추진 현황", "관심도", "온라인 반응", "근거"], key="tasks_edit")
+            hide_index=True, use_container_width=True, disabled=["추진 현황", "관심도", "온라인 반응", "근거"], key=f"{prefix}tasks_edit")
         source_line = st.text_input("자료 줄", out["source_line"])
         saved = st.form_submit_button("편집 저장")
     if saved:
@@ -241,13 +250,13 @@ def step_output(review: IssueReview) -> None:
                             "contents": [x for x in str(r["주요 내용"]).split("\n") if x.strip()]}
                            for t, r in zip(out["tasks"], rows)]
         edited["problems"] = problems
-        store.save(review.run_id, edited, editor=reviewer())
+        store.save(key, edited, editor=reviewer())
         st.session_state["flash"] = "편집 저장" + (f" — 검증 실패 {len(problems)}건" if problems else "")
         st.rerun()
     left, right = st.columns([1, 3])
-    if left.button("이슈 확정", disabled=out["_status"] == "CONFIRMED"):
+    if left.button("이슈 확정", disabled=out["_status"] == "CONFIRMED", key=f"{prefix}confirm"):
         try:
-            version = store.confirm(review.run_id, out["_version"], editor=reviewer())
+            version = store.confirm(key, out["_version"], editor=reviewer())
             st.session_state["flash"] = f"v{version}로 확정함. 월간 보고서 조립에 이 버전이 쓰임"
         except ValueError as exc:
             st.session_state["flash"] = f"확정할 수 없음: {exc}"
@@ -270,13 +279,34 @@ def month_page() -> None:
         "사실 미검토": i["progress"].get("3", {}).get("미검토", "-"), "논점 미검토": i["progress"].get("4", {}).get("미검토", "-"),
         "반응 미검토": i["progress"].get("5", {}).get("미검토", "-"), "이슈 결과물": i["output"]} for i in issues]),
         hide_index=True, use_container_width=True)
+    groups = month_groups(engine()).get(month, {})
+    if groups:
+        st.subheader("묶은 이슈")
+        st.caption("여러 실행을 보고서의 한 이슈로 묶음(`pipeline start --group` 또는 `pipeline group`). 각 실행을 1~6단계까지 "
+                   "검수한 뒤 여기서 묶음 결과물을 만든다. 같은 문서·같은 논점·같은 인용은 한 번만 셈.")
+    for n, (group, members) in enumerate(sorted(groups.items())):
+        with st.expander(f"{group} — 실행 {len(members)}개: " + ", ".join(m["issue"] for m in members)):
+            if len(members) < 2:
+                st.info("묶으려면 실행이 2개 이상 필요함.")
+                continue
+            from app.research.issue_output import gather_group, group_key
+
+            ids = [m["run_id"] for m in members]
+            try:
+                output_panel(engine(), group_key(group),
+                             lambda include, ids=ids, group=group: gather_group(engine(), ids, group, include_pending=include),
+                             ids[0], prefix=f"g{n}_")
+            except ValueError as exc:
+                st.error(f"묶을 수 없음: {exc}")
     with st.expander("새 이슈 실행"):
         name = st.text_input("이슈명")
         start = st.text_input("시작일", f"{month}-01")
         end = st.text_input("종료일", "")
         if name and end:
+            group = st.text_input("묶을 이슈(선택, 예: SOC 확충)", key="new_group")
             st.code("./.venv/bin/python -m app.research.pipeline start --name <짧은영문이름> --region 충청남도 "
-                    f"--issue \"{name}\" --start {start} --end {end} --max-questions 2", language="bash")
+                    f"--issue \"{name}\" --start {start} --end {end}" + (f" --group \"{group}\"" if group else ""),
+                    language="bash")
             st.caption("수집·분석은 길게 걸려서 터미널에서 실행함. 끝나면 이 화면에서 이어서 검수.")
 
 

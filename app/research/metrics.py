@@ -90,18 +90,39 @@ class MetricsService:
     def compute(self, run_id: str, *, provisional: bool, store: bool = True) -> dict[str, Any]:
         """``store=False`` for screens that only show the numbers (no snapshot row per page view)."""
 
+        return self.compute_runs([run_id], provisional=provisional, store=store)
+
+    def compute_runs(self, run_ids: list[str], *, provisional: bool, store: bool = True,
+                     name: Optional[str] = None) -> dict[str, Any]:
+        """Metrics of one issue, or of several issue runs reported as one issue (e.g. SOC = one run per project).
+
+        A document found by more than one run is counted once; topics with the same name are one topic whose
+        documents are the union. All runs must cover the same period. A group snapshot is not stored (its runs'
+        own snapshots stay as they are)."""
+
         from app.research.clean import FILTER_VERSION, Decision
         from app.research.collect import CollectionRepository
         from app.research.findings import FindingsRepository
         from app.orchestration.repository import TaskRepository
 
-        cfg = TaskRepository(self._engine).run_config(run_id)
-        issue = cfg["issue"]
+        if not run_ids:
+            raise ValueError("no runs to compute")
+        tasks = TaskRepository(self._engine)
+        configs = [tasks.run_config(r) for r in run_ids]
+        periods = {(c["issue"]["start_date"], c["issue"]["end_date"]) for c in configs}
+        if len(periods) != 1:
+            raise ValueError(f"runs cover different periods: {sorted(periods)}")
+        issue = dict(configs[0]["issue"])
+        if name:
+            issue["issue"] = name
         start, end = date.fromisoformat(issue["start_date"]), date.fromisoformat(issue["end_date"])
         collection = CollectionRepository(self._engine)
-        issue_id = collection.issue_id(run_id, issue["issue"])
-        if issue_id is None:
-            raise LookupError(f"run {run_id} has no collected issue yet")
+        issue_ids = []
+        for run_id, cfg in zip(run_ids, configs):
+            issue_id = collection.issue_id(run_id, cfg["issue"]["issue"])
+            if issue_id is None:
+                raise LookupError(f"run {run_id} has no collected issue yet")
+            issue_ids.append(issue_id)
 
         def in_period(ms: Optional[int]) -> Optional[date]:
             if ms is None:
@@ -111,52 +132,62 @@ class MetricsService:
 
         posts: dict[str, dict[str, Any]] = {}  # document id → {channel, day, comment}
         held: Counter = Counter()
-        # opinion posts: cleaning decisions, channel of the query that found them
-        for doc in collection.issue_documents(issue_id, "OPINION_CORPUS", FILTER_VERSION):
-            if doc["decision"] == Decision.ACCEPTED.value:
-                day = doc["result"].published_at.astimezone(KST).date() if doc["result"].published_at else None
-                posts.setdefault(doc["document_id"], {"channel": doc["channel"], "day": day, "comment": False})
-            elif doc["decision"] == Decision.HELD.value:
-                held[doc["channel"]] += 1
+        held_seen: set[tuple[str, str]] = set()  # (channel, document) so a group counts an undated post once
+
+        def hold(channel: str, document_id: str) -> None:
+            if (channel, document_id) not in held_seen:
+                held_seen.add((channel, document_id))
+                held[channel] += 1
+
+        titles: set[str] = set()
+        imported_ids: set[str] = set()
+        pages: list = []
+        for run_id, issue_id in zip(run_ids, issue_ids):
+            # opinion posts: cleaning decisions, channel of the query that found them
+            for doc in collection.issue_documents(issue_id, "OPINION_CORPUS", FILTER_VERSION):
+                if doc["decision"] == Decision.ACCEPTED.value:
+                    day = doc["result"].published_at.astimezone(KST).date() if doc["result"].published_at else None
+                    posts.setdefault(doc["document_id"], {"channel": doc["channel"], "day": day, "comment": False})
+                elif doc["decision"] == Decision.HELD.value:
+                    hold(doc["channel"], doc["document_id"])
+            with self._engine.connect() as conn:
+                # fact-search news published in the period (one document once, whatever query found it)
+                news = conn.execute(
+                    select(research_documents.c.id, research_documents.c.published_at_ms, research_queries.c.channel,
+                           research_discoveries.c.item_json)
+                    .join(research_discoveries, research_discoveries.c.document_id == research_documents.c.id)
+                    .join(research_queries, research_queries.c.id == research_discoveries.c.query_id)
+                    .where(research_queries.c.issue_id == issue_id, research_queries.c.purpose != "OPINION_CORPUS",
+                           research_queries.c.channel == "NEWS")).all()
+                # the same article from Naver and Google News can be two documents when its press URL is unknown
+                for row in sorted(news, key=lambda r: r.id):
+                    day = in_period(row.published_at_ms)
+                    title = normalize_title(json.loads(row.item_json).get("title", ""))
+                    if day and row.id not in posts and not (title and title in titles):
+                        titles.add(title)
+                        posts[row.id] = {"channel": "NEWS", "day": day, "comment": False}
+                # imports published in the period; comments apart
+                imported = conn.execute(
+                    select(research_import_items.c.document_id, research_import_items.c.period, research_documents.c.type,
+                           research_documents.c.published_at_ms)
+                    .join(research_import_batches, research_import_batches.c.id == research_import_items.c.batch_id)
+                    .join(research_documents, research_documents.c.id == research_import_items.c.document_id)
+                    .where(research_import_batches.c.run_id == run_id, research_import_items.c.status == "ACCEPTED")).all()
+                for row in imported:
+                    comment = row.type.endswith(COMMENT_SUFFIX)
+                    channel = row.type.removesuffix(COMMENT_SUFFIX)
+                    if row.period == "IN_PERIOD":
+                        imported_ids.add(row.document_id)
+                        posts.setdefault(row.document_id, {"channel": channel, "day": in_period(row.published_at_ms),
+                                                           "comment": comment})
+                    elif row.period == "UNKNOWN" and not comment:
+                        hold(channel, row.document_id)
+                pages += conn.execute(
+                    select(research_queries.c.channel, research_search_pages.c.status, research_search_pages.c.item_count)
+                    .join(research_queries, research_queries.c.id == research_search_pages.c.query_id)
+                    .where(research_queries.c.issue_id == issue_id)).all()
         with self._engine.connect() as conn:
-            # fact-search news published in the period (one document once, whatever query found it)
-            news = conn.execute(
-                select(research_documents.c.id, research_documents.c.published_at_ms, research_queries.c.channel,
-                       research_discoveries.c.item_json)
-                .join(research_discoveries, research_discoveries.c.document_id == research_documents.c.id)
-                .join(research_queries, research_queries.c.id == research_discoveries.c.query_id)
-                .where(research_queries.c.issue_id == issue_id, research_queries.c.purpose != "OPINION_CORPUS",
-                       research_queries.c.channel == "NEWS")).all()
-            # the same article from Naver and Google News can be two documents when its press URL is unknown
-            titles: set[str] = set()
-            for row in sorted(news, key=lambda r: r.id):
-                day = in_period(row.published_at_ms)
-                title = normalize_title(json.loads(row.item_json).get("title", ""))
-                if day and row.id not in posts and not (title and title in titles):
-                    titles.add(title)
-                    posts[row.id] = {"channel": "NEWS", "day": day, "comment": False}
-            # imports published in the period; comments apart
-            imported = conn.execute(
-                select(research_import_items.c.document_id, research_import_items.c.period, research_documents.c.type,
-                       research_documents.c.published_at_ms)
-                .join(research_import_batches, research_import_batches.c.id == research_import_items.c.batch_id)
-                .join(research_documents, research_documents.c.id == research_import_items.c.document_id)
-                .where(research_import_batches.c.run_id == run_id, research_import_items.c.status == "ACCEPTED")).all()
-            imported_ids = set()
-            for row in imported:
-                comment = row.type.endswith(COMMENT_SUFFIX)
-                channel = row.type.removesuffix(COMMENT_SUFFIX)
-                if row.period == "IN_PERIOD":
-                    imported_ids.add(row.document_id)
-                    posts.setdefault(row.document_id, {"channel": channel, "day": in_period(row.published_at_ms),
-                                                       "comment": comment})
-                elif row.period == "UNKNOWN" and not comment:
-                    held[channel] += 1
             api_found = {r[0] for r in conn.execute(select(research_discoveries.c.document_id)).all()}
-            pages = conn.execute(
-                select(research_queries.c.channel, research_search_pages.c.status, research_search_pages.c.item_count)
-                .join(research_queries, research_queries.c.id == research_search_pages.c.query_id)
-                .where(research_queries.c.issue_id == issue_id)).all()
 
         page_status: dict[str, Counter] = defaultdict(Counter)
         reviewed: Counter = Counter()
@@ -194,21 +225,40 @@ class MetricsService:
                    if d <= calendar.monthrange(start.year, start.month)[1]]
         trend = [{"week": b, "posts": weekly.get(b, 0)} for b in buckets] if start.month == end.month else None
 
-        plan = next(iter(TaskRepository(self._engine).stage_results(run_id, "plan").values()), {})
-        keywords = self._keywords(list(posts), issue, plan.get("protected_terms", []))
+        protected: list[str] = []
+        for run_id, cfg in zip(run_ids, configs):
+            plan = next(iter(tasks.stage_results(run_id, "plan").values()), {})
+            # each member's own issue name was its search word too, so it is not reported as a keyword
+            protected += [*plan.get("protected_terms", []), *([cfg["issue"]["issue"]] if name else [])]
+        keywords = self._keywords(list(posts), issue, list(dict.fromkeys(protected)))
         browser = sum(1 for doc_id in imported_ids if doc_id not in api_found)
 
         findings = FindingsRepository(self._engine)
         wanted = {"APPROVED"} if not provisional else {"APPROVED", "PENDING"}
-        topics = [t for t in findings.current(issue_id, "topic") if t["status"] in wanted]
-        topic_rows = [{"topic": t["payload"]["topic"], "status": t["status"],
-                       "documents": len({e["document_id"] for e in t["evidence"] if e["document_id"]})} for t in topics]
+        topic_docs: dict[str, dict[str, Any]] = {}
+        for issue_id in issue_ids:
+            for t in findings.current(issue_id, "topic"):
+                if t["status"] not in wanted:
+                    continue
+                row = topic_docs.setdefault(t["payload"]["topic"], {"status": t["status"], "docs": set()})
+                row["docs"] |= {e["document_id"] for e in t["evidence"] if e["document_id"]}
+                if t["status"] == "PENDING":
+                    row["status"] = "PENDING"
+        topic_rows = [{"topic": k, "status": v["status"], "documents": len(v["docs"])} for k, v in topic_docs.items()]
         top = max((t["documents"] for t in topic_rows), default=0)
         for t in topic_rows:
             t["stars"] = stars(t["documents"], top)
         topic_rows.sort(key=lambda t: -t["documents"])
 
-        reactions = [r for r in findings.current(issue_id, "reaction") if r["status"] in wanted]
+        reactions = []
+        seen_quotes: set[tuple[str, str]] = set()
+        for issue_id in issue_ids:
+            for r in findings.current(issue_id, "reaction"):
+                # across runs the same quote can be found twice; within one run every reaction counts
+                key = (r["payload"].get("quote", ""), r["payload"].get("channel", "")) if len(run_ids) > 1 else (r["id"], "")
+                if r["status"] in wanted and key not in seen_quotes:
+                    seen_quotes.add(key)
+                    reactions.append(r)
         labeled = [r["payload"]["label"] for r in reactions if r["payload"].get("label")]
         sentiment = {
             "public": sentiment_summary([l for l in labeled if l.get("public")]),
@@ -236,8 +286,10 @@ class MetricsService:
             "keywords": keywords, "browser_contribution": browser, "news_peaks": peaks, "topics": topic_rows, "sentiment": sentiment,
             "limits": limits,
         }
-        if store:
-            self._store(run_id, f"issue:{issue['issue']}", provisional, payload)
+        if len(run_ids) > 1:
+            payload["members"] = [c["issue"]["issue"] for c in configs]
+        if store and len(run_ids) == 1:
+            self._store(run_ids[0], f"issue:{issue['issue']}", provisional, payload)
         return payload
 
     def _keywords(self, document_ids: list[str], issue: dict[str, Any], issue_terms: Iterable[str] = ()) -> list[dict[str, Any]]:

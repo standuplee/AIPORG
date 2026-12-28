@@ -10,6 +10,23 @@
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
 
+## 묶은 이슈: 여러 실행 → 보고서 한 이슈 (2026-12-28, 사용자 결정, 맥 전체 테스트 통과)
+
+- 결정(사용자): SOC 확충처럼 여러 사업이 묶인 이슈는 사업별 run으로 수집하고 보고서에서는 한 이슈로 합친다. 이슈명은 짧은 고유 표현(여론 질의·관련성 판정이 이슈명을 그대로 쓰기 때문, 아래 유튜브 항목의 주의 참고).
+- 묶음 정보는 run 설정 JSON의 `group` 키(새 테이블·컬럼 없음). `pipeline start --group "SOC 확충"`, 나중에 붙이거나 떼기 `pipeline group --run-id … --name "SOC 확충"`(빈 문자열이면 해제, `TaskRepository.set_run_group`, `run_group_set` 이벤트 기록).
+- 집계 `MetricsService.compute_runs(run_ids, name=…)`: 기존 `compute(run_id)`는 이것의 run 1개 경우(동작 동일, 다만 같은 문서의 날짜 미상 중복 import는 이제 1건). 여러 run이면 같은 문서 1회(문서는 platform+정규화 URL로 전역 유일), 같은 이름의 논점은 문서 합집합, 같은 인용·채널 반응 1건, 각 run의 이슈명도 키워드에서 제외, 기간이 다르면 ValueError, 묶음 스냅샷은 저장하지 않음. 결과에 `members`.
+- 결과물 `issue_output.gather_group(engine, run_ids, name)`: run별 승인 재료(`_material`)를 합쳐 번호를 다시 매김(같은 문장·날짜의 사실은 하나로, 출처 합침), 사실마다 `project`, 서술 프롬프트의 사실 앞에 `[사업명]`. 저장은 `research_issue_outputs.run_id`에 `group_key(name)`("g"+sha256 31자). 단일 run `gather`는 같은 내부 함수로 바꿨고 결과 동일.
+- 화면: `issue_review.py`의 7단계 패널을 `output_panel(eng, key, current_of, llm_run_id, prefix)`로 분리하고, 월별 목록에 '묶은 이슈'(`review_view.month_groups`, 그룹별 각 이슈 최신 run) 펼침 패널 — 생성·편집·확정은 단일 이슈와 같다. 새 이슈 실행 안내 명령에 `--group` 입력 추가, `--max-questions 2` 제거.
+- 변경: `app/research/metrics.py`, `app/research/issue_output.py`, `app/research/review_view.py`, `app/research/pipeline.py`, `app/orchestration/repository.py`, `streamlit_app/issue_review.py`, `tests_v2/unit/test_research_pipeline.py`(묶음 테스트 1건: 중복 문서·사실·인용 1회, members, group_key 저장, month_groups, 해제, 기간 불일치 오류). 검증: 맥 `.venv`에서 `pytest tests_v2 tests` 전체 통과(2026-12-28).
+
+## 유튜브 수집 → run import (2026-12-28, 맥 전체 테스트 통과)
+
+- 조사 파이프라인에는 유튜브 엔진이 없다(여론 엔진은 다음 블로그·카페, 네이버 블로그, 커뮤니티). 명세 §6(유튜브 1차 = Data API)에 맞춰 `app/research/collect/youtube.py`를 추가했다: run 기간(KST, 종료일 포함)으로 search.list → videos.list(50개씩) → commentThreads.list(최상위 댓글, 댓글 꺼짐·영상 없음은 건너뜀, 그 외 API 오류는 중단), 선택 필수어(`--require`, 제목·설명·태그에 하나라도) 필터, `youtube_api_items`로 import 행 생성 → `<out_dir>/imports/youtube-<hash>.jsonl` 저장 → 한 batch로 import(기간·식별·댓글 부모·멱등은 기존 import 계약 그대로). LLM 호출 없음. 사용 유닛 출력. CLI `./.venv/bin/python -m app.research.collect.youtube --run-id <id> --query … [--require …] [--pages 1] [--comment-pages 1]` 후 `pipeline rerun --stage reaction_candidates`.
+- `app/research/imports.py`: CLI의 batch import 부분을 `import_into_run`·`print_import_summary`로 분리(동작 동일), 유튜브 CLI가 재사용.
+- 검색어는 명시 입력만 받는다. run의 `opinion_plan` 질의는 이슈 문구 그대로라(아래 주의) 유튜브 검색어로 쓰기 어렵다.
+- 주의(실측 2026-12-28, run `af4a40fc…`): 여론 질의(`build_queries`)와 관련성 판정(`key_terms`: 이슈 문구를 공백으로 나눈 토큰 중 하나라도 포함)이 이슈 문구를 그대로 쓴다. 이슈를 긴 문장("SOC 확충: 보령~대전 고속도로·충청내륙철도 등 …")으로 넣으면 질의가 문장 전체가 되고 '등'·'반영' 같은 토큰이 거의 모든 글과 일치해 관련성 필터가 사실상 꺼진다. 이슈명은 짧은 고유 표현으로 넣을 것. 여러 사업을 묶은 이슈(SOC)는 사업별 run이 현재 구조에 맞다 — 묶는 방식은 미결정.
+- 변경: `app/research/collect/youtube.py`(신규), `app/research/imports.py`, `tests_v2/unit/test_research_youtube_collect.py`(기간 경계·필수어·중복 제거·댓글 페이지·댓글 꺼짐·오류·import 기간/부모 6건). 검증: `py_compile`만(작업 환경에 의존성 없음). 다음: 맥에서 단위 테스트·전체 테스트 → 커밋.
+
 ## 로컬 Qwen 모델 설정 (2026-12-28, 맥미니 M6·32GB 이전)
 
 - 조사 엔진의 모든 LLM 호출은 `QwenQueryExpansionService` 하나를 거친다(api·pipeline·events·reporting·runner·Streamlit 검수 화면 7곳). 모델과 Ollama 주소를 환경변수로 바꿀 수 있게 했다: `AIPORG2_QWEN_MODEL`(기본 `qwen3:8b`), `AIPORG2_OLLAMA_BASE_URL`(기본 `http://localhost:11434`). 우선순위는 생성자 인자 > 환경변수 > 기본값. 호출 지점·스키마·프롬프트는 바꾸지 않았다. `RecordingLLM`의 `model_id`에 실제 모델명이 기록되므로 모델을 바꾼 실행은 이전 결과와 섞어 비교하지 않는다(명세 §14 성능·정확도 비교는 별도 측정 필요).
