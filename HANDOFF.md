@@ -25,7 +25,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - `app/research/imports.py`: CLI의 batch import 부분을 `import_into_run`·`print_import_summary`로 분리(동작 동일), 유튜브 CLI가 재사용.
 - 검색어는 명시 입력만 받는다. run의 `opinion_plan` 질의는 이슈 문구 그대로라(아래 주의) 유튜브 검색어로 쓰기 어렵다.
 - 주의(실측 2026-12-28, run `af4a40fc…`): 여론 질의(`build_queries`)와 관련성 판정(`key_terms`: 이슈 문구를 공백으로 나눈 토큰 중 하나라도 포함)이 이슈 문구를 그대로 쓴다. 이슈를 긴 문장("SOC 확충: 보령~대전 고속도로·충청내륙철도 등 …")으로 넣으면 질의가 문장 전체가 되고 '등'·'반영' 같은 토큰이 거의 모든 글과 일치해 관련성 필터가 사실상 꺼진다. 이슈명은 짧은 고유 표현으로 넣을 것. 여러 사업을 묶은 이슈(SOC)는 사업별 run이 현재 구조에 맞다 — 묶는 방식은 미결정.
-- 변경: `app/research/collect/youtube.py`(신규), `app/research/imports.py`, `tests_v2/unit/test_research_youtube_collect.py`(기간 경계·필수어·중복 제거·댓글 페이지·댓글 꺼짐·오류·import 기간/부모 6건). 검증: `py_compile`만(작업 환경에 의존성 없음). 다음: 맥에서 단위 테스트·전체 테스트 → 커밋.
+- 변경: `app/research/collect/youtube.py`(신규), `app/research/imports.py`, `tests_v2/unit/test_research_youtube_collect.py`(기간 경계·필수어·중복 제거·댓글 페이지·댓글 꺼짐·오류·import 기간/부모 6건). 검증: 맥 `.venv`에서 `pytest tests_v2 tests` 전체 통과(2026-12-28).
 
 ## 로컬 Qwen 모델 설정 (2026-12-28, 맥미니 M6·32GB 이전)
 
