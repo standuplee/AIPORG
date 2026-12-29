@@ -17,6 +17,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - `QwenQueryExpansionService.chat(repeat_penalty=)` → Ollama options. 보고서 서술은 `REPEAT_PENALTY=1.15`(추출 단계는 기본값 유지).
 - 이슈 서술을 한 번에 한 문단으로: 현황(5문장) / 논점(이해관계자 입장 포함, 4문장) / 시민 반응(주제·감성·표본, 4문장) / 종합(5문장), 채널 서술 두 문단 각 3문장. 기존 '논점·반응'을 둘로 나눔.
 - 지시문 되풀이는 문체 보정(`report_style`, '~한다'→'~함') 전 원문에서 검사(`_section.tidy`).
+- 네 번째 생성(23:12): 실패 0, 검증 문제 1(종합에 입력에 없는 숫자 120). 남은 품질 문제 → 사실 종합 `summary`가 SYNTH_PROMPT를 바꿔 쓴 문장이라 그대로 현황 입력·본문에 들어감 → `usable_summary`(표지어 "규칙에 따라"·"문서 발췌" 등 또는 SYNTH_PROMPT 8자 조각 3개 이상이면 버림), 서술 검사에 `prompt_overlap`(지시문 8자 조각 4개 이상)·표지어 추가. 반응 주제 프롬프트 예시('방제 실효성 불신')가 SOC 주제 이름으로 새어 나옴 → 일반형 예시('○○ 기대/우려/비판')로.
 - 검수 화면 작업 실행기 `_running`: 끝난 자식 프로세스가 좀비로 남아 '실행 중'으로 보이던 문제 → `waitpid(WNOHANG)`로 회수 후 판정.
 - 테스트 `test_research_reporting.py::test_prompt_echo_is_caught_and_asked_again_and_filler_dropped`, `test_qwen_query_expansion.py::test_chat_passes_repeat_penalty_only_when_asked`.
 

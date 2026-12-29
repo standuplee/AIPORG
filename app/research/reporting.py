@@ -185,7 +185,7 @@ def build_context(engine: Engine, run_id: str, *, provisional: bool, source_offs
         raise LookupError(f"run {run_id} has no collected issue")
     metrics = MetricsService(engine).compute(run_id, provisional=provisional)
     synth = next(iter(repo.stage_results(run_id, "fact_synthesize").values()), {})
-    summary = (synth.get("fact") or {}).get("summary")
+    summary = usable_summary((synth.get("fact") or {}).get("summary"))
 
     wanted = {"APPROVED", "PENDING"} if provisional else {"APPROVED"}
     findings = FindingsRepository(engine)
@@ -250,7 +250,7 @@ def build_group_context(engine: Engine, run_ids: list[str], name: str, *, provis
         if issue_id is None:
             raise LookupError(f"run {run_id} has no collected issue")
         synth = next(iter(repo.stage_results(run_id, "fact_synthesize").values()), {})
-        if (synth.get("fact") or {}).get("summary"):
+        if usable_summary((synth.get("fact") or {}).get("summary")):
             summaries.append(f"[{project}] {synth['fact']['summary']}")
         for kind in rows:
             rows[kind] += [(project, r) for r in findings.current(issue_id, kind) if r["status"] in wanted]
@@ -419,6 +419,28 @@ def prompt_echo(text: str, system: str, *, min_chars: int = 12) -> list[str]:
     return found
 
 
+def prompt_overlap(text: str, prompt: str, n: int = 8) -> int:
+    """How many different n-character runs of the prompt reappear in the text — catches a paraphrased echo
+    ("문서 발췌만으로 사실관계를 정리함") that ``prompt_echo`` misses."""
+
+    body, src = re.sub(r"\s+", "", text or ""), re.sub(r"\s+", "", prompt)
+    grams = {src[i:i + n] for i in range(len(src) - n + 1)}
+    return len({body[i:i + n] for i in range(len(body) - n + 1)} & grams)
+
+
+ECHO_MARKERS = ("규칙에 따라", "분석해 보겠", "정리해야 함", "사용해야 함", "문서 발췌")
+
+
+def usable_summary(summary: Optional[str]) -> Optional[str]:
+    """The fact synthesis summary, unless the model filled it with its own instructions (seen with qwen3)."""
+
+    from app.search.synthesizer import SYNTH_PROMPT
+
+    if not summary or any(m in summary for m in ECHO_MARKERS) or prompt_overlap(summary, SYNTH_PROMPT) >= 3:
+        return None
+    return summary
+
+
 FILLER = re.compile(r"^\s*(이상(임|입니다|함)|끝|보고를\s*마침)\.?\s*$")
 
 
@@ -517,7 +539,9 @@ class ReportWriter:
         def tidy(draft: SectionDraft) -> list[str]:
             """Clean the answer in place; the echo is looked for before the style fix rewrites endings."""
 
-            echoed = prompt_echo(draft.text, system)
+            echoed = prompt_echo(draft.text, system) or (
+                ["지시문을 바꿔 쓴 문장"] if prompt_overlap(draft.text, system) >= 4
+                or any(m in draft.text for m in ECHO_MARKERS) else [])
             draft.text = drop_filler(report_style(resolve_aliases(draft.text, aliases or {})))
             return verify_text(draft.text, allowed, source_ids) + (
                 [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else [])
@@ -553,7 +577,8 @@ class ReportWriter:
                   "sentiment": r["label"].get("sentiment")} for r in public]
         proposed = await self._ask(
             f"아래 시민 반응을 보고 반복되는 주제를 최대 {MAX_THEMES}개로 정한다. id는 H1, H2… 순서로 쓴다. "
-            "name은 '방제 실효성 불신'처럼 짧은 명사구, description은 한 문장이다. 입력에 없는 주제를 만들지 않는다.",
+            "name은 '○○ 기대', '○○ 우려', '○○ 비판'처럼 짧은 명사구로 이 이슈의 반응에서 고르고, description은 한 문장이다. "
+            "입력 반응에 없는 주제를 만들지 않는다.",
             {"issue": ctx.issue["issue"], "reactions": brief[:THEME_SAMPLE]}, ThemeProposals)
         themes = {t.id: t for t in proposed.themes[:MAX_THEMES]}
         assigned: dict[str, str] = {}

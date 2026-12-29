@@ -231,3 +231,13 @@ def test_prompt_echo_is_caught_and_asked_again_and_filler_dropped() -> None:
     assert all(p == 1.15 for p in llm.penalties)  # report prose is asked with a repeat penalty
     assert "입력으로 받은 자료만" not in render_markdown(report)
     assert not any("지시문" in p for p in report.problems)
+
+
+def test_echoed_fact_summary_is_dropped_and_paraphrased_echo_counted() -> None:
+    from app.research.reporting import prompt_overlap, usable_summary
+    from app.search.synthesizer import SYNTH_PROMPT
+
+    echo = "서산공항 관련 이슈의 사실관계를 문서 발췌만으로 정리함. 규칙에 따라 문서에 명시된 내용만을 사용함."
+    good = "보령~대전 고속도로가 제3차 고속도로 건설계획에 반영되어 이동시간 단축이 전망됨."
+    assert usable_summary(echo) is None and usable_summary(good) == good and usable_summary(None) is None
+    assert prompt_overlap(SYNTH_PROMPT[:200], SYNTH_PROMPT) > 50 and prompt_overlap(good, SYNTH_PROMPT) == 0
