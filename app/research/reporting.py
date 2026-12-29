@@ -456,6 +456,22 @@ def echo_sentence(sentence: str, system: str) -> bool:
         or any(m in sentence for m in ECHO_MARKERS)
 
 
+_WORK_NOTE = re.compile(r"(?<![A-Za-z0-9])[FT]\d{1,2}(?![0-9])|합쳐서?\s*서술|중복되므로|입력 자료|입력 데이터")
+MIN_SECTION_CHARS = 80
+
+
+def drop_work_notes(text: str) -> str:
+    """Sentences where the model talks about its own input ('F3과 F5를 합쳐서 서술함', '(출처: 입력 자료)') go."""
+
+    text = re.sub(r"\(\s*출처\s*:\s*입력 자료\s*\)", "", text)
+    paras = []
+    for para in re.split(r"\n\s*\n", text):
+        kept = [x for x in re.split(r"(?<=[.!?。])\s+", para.strip()) if x and not _WORK_NOTE.search(x)]
+        if kept:
+            paras.append(" ".join(kept))
+    return "\n\n".join(paras)
+
+
 def strip_echo(text: str, system: str) -> str:
     """Drop the sentences that repeat the instructions, keeping paragraph breaks."""
 
@@ -591,7 +607,7 @@ class ReportWriter:
 
     async def _section(self, report: Report, label: str, instruction: str, payload: dict[str, Any],
                        source_ids: Iterable[str], aliases: Optional[dict[str, list[str]]] = None,
-                       fallback: Optional[str] = None) -> str:
+                       fallback: Optional[str] = None, min_chars: int = 0) -> str:
         """Narrative text checked against its own input; one re-ask with the problems, then marked."""
 
         allowed = numbers_in(json.dumps(payload, ensure_ascii=False))
@@ -607,11 +623,13 @@ class ReportWriter:
                 ["지시문을 바꿔 쓴 문장"] if reworded or any(m in draft.text for m in ECHO_MARKERS) else [])
             if echoed and strip_echo(draft.text, system) and len(strip_echo(draft.text, system)) >= 0.5 * len(draft.text):
                 draft.text, echoed = strip_echo(draft.text, system), []  # a stray clause: cut it, keep the rest
-            draft.text = drop_repeats(drop_filler(report_style(resolve_aliases(draft.text, aliases or {}))))
+            draft.text = drop_repeats(drop_work_notes(drop_filler(report_style(resolve_aliases(draft.text, aliases or {})))))
             if no_background:  # the model tags every sentence [맥락] when it is given no BACKGROUND fact at all
                 draft.text = re.sub(r"\[맥락\]\s*", "", draft.text)
+            short = len(re.sub(r"\s+", "", draft.text)) < min_chars
             return verify_text(draft.text, allowed, source_ids) + (
-                [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else [])
+                [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else []) + (
+                ["서술이 너무 짧음: 지시한 문장 수만큼 자료의 내용을 쓸 것"] if short else [])
 
         try:
             draft = await self._ask(system, payload, SectionDraft, tokens=SECTION_TOKENS)
@@ -635,8 +653,8 @@ class ReportWriter:
             report.problems.append(f"{label}: 생성 실패 ({type(exc).__name__})")
             return f"※ {label} 생성 실패({type(exc).__name__}) — 다시 실행하면 이 부분만 새로 요청함"
         draft.text = collapse_citations(resolve_aliases(draft.text, aliases or {}))
-        style = [p for p in problems if p.startswith("문체")]
-        problems = [p for p in problems if not p.startswith("문체")]  # style alone does not block the report
+        style = [p for p in problems if p.startswith(("문체", "서술이 너무 짧음"))]
+        problems = [p for p in problems if not p.startswith(("문체", "서술이 너무 짧음"))]  # these alone do not block
         if style:
             report.notes.append(f"{label}: {style[0]}")
         if problems:
@@ -914,7 +932,7 @@ async def build_report(llm, contexts: list[IssueContext], *, title: str, chart_d
     report.add("p", await writer._section(report, "핵심 요약", (
         "보고서 첫 장의 핵심 요약을 한 문단(4~6문장)으로 쓴다. key_facts의 정책 사실 2~3개(출처 id 포함)와 "
         "public_themes의 여론 흐름을 담고, 같은 내용을 되풀이하지 않는다."),
-        summary_payload, every_source))
+        summary_payload, every_source, min_chars=MIN_SECTION_CHARS))
 
     for n, ctx in enumerate(contexts, 1):
         await writer.issue_sections(report, n, ctx, *themes[ctx.run_id])

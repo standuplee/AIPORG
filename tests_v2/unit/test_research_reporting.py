@@ -176,7 +176,8 @@ def test_a_timeout_marks_one_part_and_a_rerun_reuses_cached_answers() -> None:
     again = FakeLLM()
     rerun = asyncio.run(build_report(again, [_context()], title="t", cache=cache))
     assert rerun.status == "FINAL"
-    assert again.calls == ["SectionDraft"]  # only the part that failed is asked again
+    # only the part that failed is asked again (twice: the fake summary is short, so it is re-asked once)
+    assert again.calls == ["SectionDraft", "SectionDraft"]
 
 
 def test_a_cut_off_answer_is_asked_again_shorter_with_more_room() -> None:
@@ -298,3 +299,25 @@ def test_background_tag_dropped_when_input_has_no_background_fact() -> None:
     plain = asyncio.run(writer._section(report, "요약", "요약을 쓴다.", {"facts": [{"period": "IN_PERIOD"}]}, ["S1"]))
     kept = asyncio.run(writer._section(report, "현황", "현황을 쓴다.", {"facts": [{"period": "BACKGROUND"}]}, ["S1"]))
     assert not plain.startswith("[맥락]") and kept.startswith("[맥락]")
+
+
+def test_work_notes_dropped_and_short_summary_reasked() -> None:
+    from app.research.reporting import Report, ReportWriter, drop_work_notes
+
+    text = ("정부가 12개 기관 배치를 발표함 [S3]. 다만 F3과 F5는 중복되므로 합쳐서 서술함. "
+            "표본이 작아 대표성 없음 [S3]. (출처: 입력 자료)\n\nGTX-F 노선도 반영됨.")
+    assert drop_work_notes(text) == "정부가 12개 기관 배치를 발표함 [S3]. 표본이 작아 대표성 없음 [S3].\n\nGTX-F 노선도 반영됨."
+
+    class Short(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self.asked = 0
+
+        async def chat(self, system, user, schema, **kw):
+            self.asked += 1
+            text = "충남 공공기관 이전 관련 보고서" if self.asked == 1 else "정부는 충남에 공공기관 12곳을 배치하는 제2차 지방이전 계획을 발표함 [S1]. " * 3
+            return SectionDraft(text=text, claim_source_ids=["S1"])
+
+    llm, report = Short(), Report("t")
+    out = asyncio.run(ReportWriter(llm)._section(report, "핵심 요약", "요약을 쓴다.", {"기관 수": 12, "차수": 2}, ["S1"], min_chars=80))
+    assert llm.asked == 2 and out.startswith("정부는") and not report.problems

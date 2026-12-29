@@ -24,6 +24,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - 여덟 번째 생성: 잘라낸 뒤 남은 것이 느슨하게 바꿔 쓴 규칙 문장('길이는 900자를 넘기지 않음')이라 실패. → `echo_sentence`에 STYLE과 5자 조각 3개 이상·'주세요' 포함 조건 추가(이전 보고서 서술 문장에서 오탐 없음 확인).
 - 보완 자료 붙여넣기(2026-12-29): 내장 브라우저는 파일 업로드 칸에 파일을 넣을 수 없음 → 검수 화면 '보완 자료 가져오기'에 'JSONL 붙여넣기'(자료 이름 + 본문) 추가, 가져오기 성공 시 `output/research/supplements/<이름>.jsonl`로 저장. 이름은 `review_view.paste_name`으로 정리(경로 불가). X 수집: 내장 브라우저 X 로그인 후 검색(최신·인기, since/until)과 글 페이지 답글. X 검색은 몇 분 쓰면 요청 제한("Something went wrong")이 걸리고 15분쯤 뒤 풀림. 답글은 페이지 스크립트 스크롤로는 안 불러와지고 탭 스크롤로 불러와짐.
 - 월간 보고서 생성에 '개별 실행(묶지 않은 이슈)' 선택 추가(`report_command(run_ids=...)`) — 충남 공공기관 이전처럼 단독 이슈 보고서용. `_running`은 pid가 살아 있어도 `ps` 명령줄이 우리 작업(`-m app.research.`·`-m app.search.`·`-m pytest`)이 아니면 끝난 것으로 봄(서버 재시작 뒤 pid 재사용으로 버튼이 막히던 문제, `review_view.is_job_command`).
+- 충남 공공기관 이전(run d72c5a3a) 첫 보고서: 핵심 요약이 "충남 공공기관 이전 관련 보고서" 한 줄, 현황에 작업 메모("F3과 F5를 합쳐서 서술함", "(출처: 입력 자료)"). → `drop_work_notes`(사실·주제 번호 F3/T2, '합쳐서 서술', '중복되므로', '입력 자료' 문장 제거), `_section(min_chars=…)`: 핵심 요약은 공백 뺀 80자 미만이면 한 번 다시 요청(막지는 않고 notes에 남김).
 - 검수 화면 작업 실행기 `_running`: 끝난 자식 프로세스가 좀비로 남아 '실행 중'으로 보이던 문제 → `waitpid(WNOHANG)`로 회수 후 판정.
 - 테스트 `test_research_reporting.py::test_prompt_echo_is_caught_and_asked_again_and_filler_dropped`, `test_qwen_query_expansion.py::test_chat_passes_repeat_penalty_only_when_asked`.
 
