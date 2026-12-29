@@ -488,6 +488,25 @@ def drop_filler(text: str) -> str:
     return "\n\n".join(p for p in text.split("\n\n") if p.strip() and not FILLER.match(p.strip()))
 
 
+def reaction_fallback(part: dict[str, Any]) -> Optional[str]:
+    """Citizen-reaction paragraph written by code from the same input, for when the model only echoes its rules."""
+
+    sent = part.get("public_sentiment") or {}
+    if not sent.get("n"):
+        return None
+    out = []
+    if sent.get("ratios"):
+        shares = sorted(((v, SENTIMENT_KO[k]) for k, v in sent["ratios"].items() if v), reverse=True)
+        out.append(f"시민 반응 {sent['n']}건 기준 " + ", ".join(f"{ko} {v}%" for v, ko in shares) + "로 나타남.")
+    else:
+        out.append(f"시민 반응은 {sent['n']}건으로 비율을 산출하지 않음.")
+    themes = part.get("public_reaction_themes") or []
+    if themes:
+        out.append("주요 반응 주제는 " + ", ".join(f"{t['name']}({t['count']}건)" for t in themes[:3]) + " 순임.")
+    out.append(f"{sent.get('judgement') or '대표성 없음'}으로, 수집 채널에 따라 반응이 모인 정도가 달라 상대적 경향으로만 해석함.")
+    return " ".join(out)
+
+
 def verify_text(text: str, allowed_numbers: set[str], source_ids: Iterable[str]) -> list[str]:
     problems = []
     foreign = sorted({t for t in _ANY_TAG.findall(text) if not _CITE.fullmatch(t)})
@@ -568,7 +587,8 @@ class ReportWriter:
         return out
 
     async def _section(self, report: Report, label: str, instruction: str, payload: dict[str, Any],
-                       source_ids: Iterable[str], aliases: Optional[dict[str, list[str]]] = None) -> str:
+                       source_ids: Iterable[str], aliases: Optional[dict[str, list[str]]] = None,
+                       fallback: Optional[str] = None) -> str:
         """Narrative text checked against its own input; one re-ask with the problems, then marked."""
 
         allowed = numbers_in(json.dumps(payload, ensure_ascii=False))
@@ -597,6 +617,14 @@ class ReportWriter:
                     retry += "\n지시 사항은 본문에 옮겨 쓰지 않고 자료의 내용만 쓴다."
                 draft = await self._ask(retry, payload, SectionDraft, tokens=SECTION_TOKENS)
                 problems = tidy(draft)
+            if any(p.startswith("지시문") for p in problems):  # still echoing: keep what is left, or the fallback
+                left = strip_echo(draft.text, system)
+                if len(re.sub(r"\s+", "", left)) >= 40:
+                    draft.text = left
+                    problems = verify_text(left, allowed, source_ids)
+                elif fallback:
+                    report.notes.append(f"{label}: 모델 서술이 지시문 되풀이라 입력 수치로 대신 작성함")
+                    return fallback
         except Exception as exc:  # timeout, cut-off JSON: keep the rest of the report, mark this part
             report.problems.append(f"{label}: 생성 실패 ({type(exc).__name__})")
             return f"※ {label} 생성 실패({type(exc).__name__}) — 다시 실행하면 이 부분만 새로 요청함"
@@ -704,7 +732,8 @@ class ReportWriter:
         ]
         aliases = {**{f["id"]: f["source_ids"] for f in ctx.facts}, **{t["id"]: t["source_ids"] for t in ctx.topics}}
         for label, instruction, part in parts:
-            text = await self._section(report, f"{name} {label}", instruction, part, source_ids, aliases)
+            text = await self._section(report, f"{name} {label}", instruction, part, source_ids, aliases,
+                                       fallback=reaction_fallback(part) if label == "시민 반응" else None)
             for para in [p.strip() for p in text.split("\n\n") if p.strip()]:
                 report.add("p", para)
 

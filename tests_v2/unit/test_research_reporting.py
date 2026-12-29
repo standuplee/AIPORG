@@ -265,3 +265,15 @@ def test_reworded_instruction_line_is_cut() -> None:
     line = "시민 반응 주제와 감정 분포를 한 문단(4문장 이내)으로 쓴다."
     assert prompt_overlap(line, instruction) >= 3
     assert strip_echo(line + " 부정 반응이 47.7%임.", instruction) == "부정 반응이 47.7%임."
+
+
+def test_reaction_fallback_uses_only_input_numbers() -> None:
+    from app.research.reporting import numbers_in, reaction_fallback
+
+    part = {"public_reaction_themes": [{"name": "GTX-C 연장 기대", "count": 66}, {"name": "철도 수요 부족 비판", "count": 44}],
+            "public_sentiment": {"n": 352, "counts": {}, "ratios": {"negative": 47.7, "neutral": 33.0, "positive": 19.3, "mixed": 0.0},
+                                 "judgement": "표본 기준 비율 (대표성 없음)"}}
+    text = reaction_fallback(part)
+    assert text.startswith("시민 반응 352건 기준 부정 47.7%, 중립 33.0%, 긍정 19.3%")
+    assert "GTX-C 연장 기대(66건)" in text and numbers_in(text) <= numbers_in(str(part))
+    assert reaction_fallback({"public_sentiment": {"n": 0}}) is None
