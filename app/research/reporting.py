@@ -26,6 +26,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
@@ -213,6 +214,98 @@ def build_context(engine: Engine, run_id: str, *, provisional: bool, source_offs
                   "label": row["payload"].get("label") or {}, "source_ids": cite(row), "status": row["status"]}
                  for n, row in enumerate(rows["reaction"], 1)]
     return IssueContext(run_id, issue, metrics, summary, facts, topics, reactions,
+                        {s.id: s for s in sources.values()})
+
+
+def build_group_context(engine: Engine, run_ids: list[str], name: str, *, provisional: bool,
+                        source_offset: int = 0) -> IssueContext:
+    """Several runs reported as one issue (e.g. SOC 확충 = one run per project + a facts-only run for the whole).
+
+    Same rules as ``issue_output.gather_group``: a fact with the same text and date is one fact (sources merged),
+    a topic with the same name is one topic (documents merged), a quote from the same channel is one reaction.
+    Facts say which project they belong to; metrics are those of all runs together (``compute_runs``)."""
+
+    from app.orchestration.repository import TaskRepository
+    from app.research.collect import CollectionRepository
+    from app.research.findings import FindingsRepository
+    from app.research.metrics import MetricsService
+
+    run_ids = list(dict.fromkeys(run_ids))
+    if len(run_ids) < 2:
+        raise ValueError("a group needs at least two runs")
+    repo, collection, findings = TaskRepository(engine), CollectionRepository(engine), FindingsRepository(engine)
+    metrics = MetricsService(engine).compute_runs(run_ids, provisional=provisional, store=False, name=name)
+    wanted = {"APPROVED", "PENDING"} if provisional else {"APPROVED"}
+    rows: dict[str, list[tuple[str, dict[str, Any]]]] = {"fact": [], "topic": [], "reaction": []}
+    summaries, configs = [], []
+    for run_id in run_ids:
+        cfg = repo.run_config(run_id)
+        configs.append(cfg)
+        project = cfg["issue"]["issue"]
+        issue_id = collection.issue_id(run_id, project)
+        if issue_id is None:
+            raise LookupError(f"run {run_id} has no collected issue")
+        synth = next(iter(repo.stage_results(run_id, "fact_synthesize").values()), {})
+        if (synth.get("fact") or {}).get("summary"):
+            summaries.append(f"[{project}] {synth['fact']['summary']}")
+        for kind in rows:
+            rows[kind] += [(project, r) for r in findings.current(issue_id, kind) if r["status"] in wanted]
+
+    order: list[str] = []
+    for kind in ("fact", "topic", "reaction"):
+        for _, row in rows[kind]:
+            order += [e["document_id"] for e in row["evidence"] if e["document_id"] and e["document_id"] not in order]
+    sources = _sources(engine, order, source_offset)
+
+    def cite(evidence) -> list[str]:
+        return list(dict.fromkeys(sources[e["document_id"]].id for e in evidence if e["document_id"] in sources))
+
+    merged_facts: dict[tuple[str, Optional[str]], dict[str, Any]] = {}
+    for project, row in rows["fact"]:
+        p = row["payload"]
+        text = p.get("event") or p.get("fact") or ""
+        key = (re.sub(r"\s+", "", text), p.get("date"))
+        if key in merged_facts:
+            merged_facts[key]["evidence"] += row["evidence"]
+            merged_facts[key]["status"] = "PENDING" if "PENDING" in (merged_facts[key]["status"], row["status"]) else row["status"]
+            continue
+        merged_facts[key] = {"type": p["type"], "date": p.get("date"), "text": f"[{project}] {text}",
+                             "period": p.get("period") or "UNKNOWN", "evidence": list(row["evidence"]),
+                             "status": row["status"]}
+    facts = [{"id": f"F{n}", **{k: v for k, v in f.items() if k != "evidence"}, "source_ids": cite(f["evidence"])}
+             for n, f in enumerate(sorted(merged_facts.values(), key=lambda f: (f["date"] is None, f["date"] or "", f["text"])), 1)]
+
+    stars = {t["topic"]: t for t in metrics["topics"]}
+    merged_topics: dict[str, dict[str, Any]] = {}
+    for _, row in rows["topic"]:
+        p = row["payload"]
+        t = merged_topics.setdefault(p["topic"], {"topic": p["topic"], "summary": p["summary"], "evidence": []})
+        t["evidence"] += row["evidence"]
+    topics = [{"id": f"T{n}", "topic": t["topic"], "summary": t["summary"],
+               "documents": stars.get(t["topic"], {}).get("documents", 0), "stars": stars.get(t["topic"], {}).get("stars"),
+               "source_ids": cite(t["evidence"])} for n, t in enumerate(merged_topics.values(), 1)]
+    topics.sort(key=lambda t: -t["documents"])
+
+    # interleave the projects so the theme sample (the first reactions) is not one project's alone
+    by_project: dict[str, list[dict[str, Any]]] = {}
+    for project, row in rows["reaction"]:
+        by_project.setdefault(project, []).append(row)
+    interleaved = [row for batch in zip_longest(*by_project.values()) for row in batch if row is not None]
+    seen, reactions = set(), []
+    for row in interleaved:
+        p = row["payload"]
+        key = (p["quote"], p["channel"])
+        if key in seen:
+            continue
+        seen.add(key)
+        reactions.append({"id": f"R{len(reactions) + 1}", "quote": p["quote"], "channel": p["channel"],
+                          "label": p.get("label") or {}, "source_ids": cite(row["evidence"]), "status": row["status"]})
+    starts = {c["issue"]["start_date"] for c in configs}
+    ends = {c["issue"]["end_date"] for c in configs}
+    if len(starts) > 1 or len(ends) > 1:
+        raise ValueError("grouped runs must cover the same period")
+    issue = {**configs[0]["issue"], "issue": name, "members": [c["issue"]["issue"] for c in configs]}
+    return IssueContext(f"group:{name}", issue, metrics, "\n".join(summaries) or None, facts, topics, reactions,
                         {s.id: s for s in sources.values()})
 
 
@@ -842,7 +935,7 @@ def render_html(report: Report) -> str:
 
 # ------------------------------------------------------------------ CLI
 def main(argv: Optional[list[str]] = None) -> None:
-    """./.venv/bin/python -m app.research.reporting --run-id <id> [--run-id <id> …] --title "2026년 10월 …" [--provisional]"""
+    """./.venv/bin/python -m app.research.reporting [--run-id <id> …] [--group "SOC 확충" …] --title "2026년 10월 …" [--provisional]"""
 
     from dotenv import load_dotenv
 
@@ -851,7 +944,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     from app.research.query_expansion import QwenQueryExpansionService
 
     parser = argparse.ArgumentParser(description=main.__doc__)
-    parser.add_argument("--run-id", action="append", required=True)
+    parser.add_argument("--run-id", action="append", default=[])
+    parser.add_argument("--group", action="append", default=[],
+                        help="묶은 이슈 이름 (그 그룹의 사업별 최신 실행을 한 이슈로; 반복 가능)")
     parser.add_argument("--title", required=True)
     parser.add_argument("--out", type=Path, default=Path("output/report"))
     parser.add_argument("--provisional", action="store_true", help="include findings not yet reviewed (DRAFT)")
@@ -859,11 +954,22 @@ def main(argv: Optional[list[str]] = None) -> None:
     args = parser.parse_args(argv)
     load_dotenv()
     repo = _repository()
+    if not args.run_id and not args.group:
+        parser.error("--run-id 또는 --group이 필요합니다")
     contexts: list[IssueContext] = []
     for run_id in args.run_id:
         offset = sum(len(c.sources) for c in contexts)
         contexts.append(build_context(repo.engine, run_id, provisional=args.provisional, source_offset=offset))
-    llm = RecordingLLM(QwenQueryExpansionService(), LLMCallRepository(repo.engine), run_id=args.run_id[0],
+    from app.research.evaluation import group_runs
+
+    first_run = args.run_id[0] if args.run_id else None
+    for name in args.group:
+        members = group_runs(repo.engine, name)
+        first_run = first_run or members[0]
+        offset = sum(len(c.sources) for c in contexts)
+        contexts.append(build_group_context(repo.engine, members, name, provisional=args.provisional,
+                                            source_offset=offset))
+    llm = RecordingLLM(QwenQueryExpansionService(), LLMCallRepository(repo.engine), run_id=first_run,
                        task_id=None, stage="report")
     args.out.mkdir(parents=True, exist_ok=True)
     report = asyncio.run(build_report(llm, contexts, title=args.title,

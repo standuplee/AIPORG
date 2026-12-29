@@ -10,6 +10,13 @@
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
 
+## 월간 보고서에 묶은 이슈를 한 이슈로 (2026-12-29, 맥 전체 테스트 663 통과)
+
+- `reporting.build_group_context(engine, run_ids, name, provisional=, source_offset=)`: 그룹 실행들을 IssueContext 하나로 — 같은 문장·날짜 사실 1건(출처 합침, 앞에 `[사업명]`), 같은 이름 논점 1건(근거 합침, 관심도는 `compute_runs` 집계), 같은 인용·채널 반응 1건, 주제 표본이 한 사업에 치우치지 않게 사업별로 번갈아 배치, 사업별 사실 요약을 `[사업명]`으로 이어 붙임, 기간 다르면 ValueError. `issue["members"]`.
+- CLI `--group "SOC 확충"`(반복, `evaluation.group_runs`로 사업별 최신 실행), `--run-id`는 선택이 됨.
+- 검수 화면 월별 목록 '월간 보고서 생성'(`review_view.report_command`: 제목·묶은 이슈·출력 폴더 검사·인용, 기본 `--provisional`) → 백그라운드, 로그 `admin-report-*.log`.
+- 테스트 `test_research_pipeline.py::test_monthly_report_group_context_merges_runs_into_one_issue`, `test_review_screen_report_command`.
+
 ## 묶은 이슈 전체 사실 조사: 사실 조사만 하는 실행 (2026-12-29, 맥 전체 테스트 661 통과)
 
 - 근거: SOC 사전 채점에서 AIPORG 누락 사실은 전부 묶음 전체 보도에만 있는 것(20개 사업·33조 8,887억, 보령선 미반영, 완주~세종·태안~안성, 의왕~천안 3복선, 2027 국비 내역).

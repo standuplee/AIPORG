@@ -745,3 +745,42 @@ def test_review_screen_start_and_test_commands() -> None:  # issue_review.py 새
         with pytest.raises(ValueError):
             start_command("/v/py", **args)
     assert shlex.split(test_command("/v/py")) == ["/v/py", "-m", "pytest", "tests_v2", "tests", "-q"]
+
+
+def test_monthly_report_group_context_merges_runs_into_one_issue(env) -> None:  # reporting.py --group
+    from app.research.reporting import build_context, build_group_context
+
+    a = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                 explore=ONE_ROUND, group="G")
+    b = pipeline.start_issue_run(env.repo, ISSUE.model_copy(update={"issue": "충청내륙철도"}), "rail", env.out,
+                                 max_questions=1, with_community=False, explore=ONE_ROUND, group="G")
+    env.worker(community=None).run_until_idle()
+
+    single = build_context(env.repo.engine, a, provisional=True)
+    ctx = build_group_context(env.repo.engine, [a, b], "G", provisional=True, source_offset=3)
+    assert ctx.issue["issue"] == "G" and ctx.issue["members"] == [ISSUE.issue, "충청내륙철도"]
+    # the fake runs found the same documents: each fact, topic and quote appears once
+    assert len(ctx.facts) == len(single.facts) and len(ctx.reactions) == len(single.reactions)
+    assert len({t["topic"] for t in ctx.topics}) == len(ctx.topics) == len(single.topics)
+    assert all(f["text"].startswith("[") for f in ctx.facts) and [f["id"] for f in ctx.facts][:1] == ["F1"]
+    assert ctx.metrics["members"] == [ISSUE.issue, "충청내륙철도"]
+    assert all(int(s[1:]) > 3 for s in ctx.sources)  # ids continue after the earlier issues' sources
+    cited = {s for item in ctx.facts + ctx.topics + ctx.reactions for s in item["source_ids"]}
+    assert cited <= set(ctx.sources)
+    with pytest.raises(ValueError):
+        build_group_context(env.repo.engine, [a, a], "G", provisional=True)
+
+
+def test_review_screen_report_command() -> None:
+    import shlex
+
+    from app.research.review_view import report_command
+
+    cmd = report_command("/v/py", title="2026년 11~12월 보고서", groups=["SOC 확충", " "], run_ids=["b" * 32],
+                         out="output/report/2026-11")
+    assert shlex.split(cmd) == ["/v/py", "-m", "app.research.reporting", "--title", "2026년 11~12월 보고서", "--out",
+                                "output/report/2026-11", "--group", "SOC 확충", "--run-id", "b" * 32, "--provisional"]
+    for bad in ({"title": " "}, {"groups": [], "run_ids": []}, {"run_ids": ["x;ls"]}, {"out": "../etc"}, {"out": "/tmp/x y"}):
+        args = {"title": "t", "groups": ["G"], "run_ids": [], "out": "output/report/x", **bad}
+        with pytest.raises(ValueError):
+            report_command("/v/py", **args)

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app.research.review_view as _review_view  # noqa: E402
 
-if not hasattr(_review_view, "start_command"):  # a server started before an update keeps the old module; load the new one
+if not hasattr(_review_view, "report_command"):  # a server started before an update keeps the old module; load the new one
     import importlib
 
     importlib.reload(_review_view)
@@ -442,6 +442,17 @@ def month_page() -> None:
                              ids[0], prefix=f"g{n}_")
             except ValueError as exc:
                 st.error(f"묶을 수 없음: {exc}")
+    with st.expander("월간 보고서 생성"):
+        from app.research.review_view import report_command
+
+        title = st.text_input("제목", f"{month[:4]}년 {int(month[5:7])}월 충청남도 온라인 여론분석 보고서", key="rep_title")
+        chosen = st.multiselect("묶은 이슈", sorted(groups), default=sorted(groups), key="rep_groups")
+        out_dir = st.text_input("출력 폴더", f"output/report/{month}", key="rep_out")
+        provisional = st.checkbox("검수 전 항목 포함 (DRAFT)", value=True, key="rep_prov")
+        st.caption("Qwen이 서술·주제 이름·과제 표를 쓰고 숫자·표·차트는 코드가 만듦. 결과: report.md / report.html")
+        admin_job("report", "보고서 생성", lambda: report_command(
+            sys.executable, title=title, groups=chosen, run_ids=[], out=out_dir,
+            provisional=provisional))
     with st.expander("새 이슈 실행"):
         from app.research.review_view import start_command
 

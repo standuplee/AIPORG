@@ -189,6 +189,28 @@ def start_command(python: str, *, name: str, region: str, issue: str, start: str
     return cmd
 
 
+def report_command(python: str, *, title: str, groups: list[str], run_ids: list[str], out: str,
+                   provisional: bool = True) -> str:
+    """`reporting` for the review screen's report button: groups and single runs as issues, in the given order."""
+
+    import shlex
+
+    q = shlex.quote
+    groups = [g.strip() for g in groups if g and g.strip()]
+    if not (title or "").strip():
+        raise ValueError("보고서 제목이 필요합니다")
+    if not groups and not run_ids:
+        raise ValueError("이슈(묶은 이슈 또는 실행)를 하나 이상 고르세요")
+    for run_id in run_ids:
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ValueError(f"not a run id: {run_id!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", out) or ".." in out:
+        raise ValueError("출력 폴더는 영문 상대 경로 (예: output/report/2026-11-12)")
+    cmd = f"{q(python)} -m app.research.reporting --title {q(title.strip())} --out {q(out)}"
+    cmd += "".join(f" --group {q(g)}" for g in groups) + "".join(f" --run-id {r}" for r in run_ids)
+    return cmd + (" --provisional" if provisional else "")
+
+
 def test_command(python: str) -> str:
     """The full test suite, for running it from the review screen when no terminal is at hand."""
 
