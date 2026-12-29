@@ -330,3 +330,65 @@ def test_refine_keywords_rejects_unrelated_merges_and_absorbs_words_that_only_li
     assert out["전환"].variants == [] and out["신호탄"].variants == []   # no shared stem -> not merged
     assert out["정의로운 전환"].doc_count == 2 and "정의" not in out      # the fragment only lives inside the phrase
     assert out["전환"].doc_count == 6                                    # "전환" is also used outside it, so it stays
+
+
+def test_verifier_sees_channel_and_context_and_rejections_are_logged():
+    import json
+    import logging
+
+    from app.search.opinion import (
+        FILTER_PROMPT,
+        VERIFY_PROMPT,
+        EvidenceCheck,
+        EvidenceCheckBatch,
+        OpinionFilterBatch,
+        OpinionFilterResult,
+        TopicExtraction,
+        find_reaction_candidates,
+    )
+
+    seen = {}
+
+    class Qwen:
+        async def chat(self, system, user, schema, *, num_ctx=None):
+            data = json.loads(user)
+            if schema is OpinionFilterBatch:
+                return OpinionFilterBatch(results=[OpinionFilterResult(
+                    result_id=p["result_id"], relevant=True, content_type="REACTION",
+                    reaction_evidence=p["title"].split(" ", 1)[1]) for p in data["posts"]])
+            if schema is EvidenceCheckBatch:
+                seen["items"] = data["items"]
+                return EvidenceCheckBatch(checks=[EvidenceCheck(result_id=i["result_id"],
+                                                                is_actual_reaction="냉소" in i["context"], reason="뉴스 제목")
+                                                  for i in data["items"]])
+            if schema is TopicExtraction:
+                return TopicExtraction(topics=[])
+            raise AssertionError(schema)
+
+    sneer = _hit(1, "글 완공까지 10년 ㅋㅋ", "고속도로 생기네 냉소", channel=C.COMMUNITY)
+    title = _hit(2, "글 제3차 고속도로 계획 발표", "기사 제목만 옮김", channel=C.COMMUNITY)
+    logged = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            logged.append(record.getMessage())
+
+    # a handler on the module logger itself: other tests may reconfigure logging (run logs) before this one
+    log, keep = logging.getLogger("app.search.opinion"), Keep(level=logging.INFO)
+    saved = (log.level, log.disabled)
+    log.addHandler(keep)
+    log.setLevel(logging.INFO)
+    log.disabled = False
+    try:
+        out = asyncio.run(find_reaction_candidates(Qwen(), ISSUE, ["q"], [sneer, title], {}, []))
+    finally:
+        log.removeHandler(keep)
+        log.setLevel(saved[0])
+        log.disabled = saved[1]
+    assert [i["channel"] for i in seen["items"]] == ["COMMUNITY", "COMMUNITY"]
+    assert seen["items"][0]["context"] == "고속도로 생기네 냉소"  # the verifier reads the quote in its post
+    assert [c.result_id for c in out.candidates] == [sneer.result_id]
+    assert out.filtered_out["verification_rejected"] == 1
+    rejected = [m for m in logged if m.lstrip().startswith("반응 검증 제외")]
+    assert len(rejected) == 1 and "[COMMUNITY]" in rejected[0] and "제3차 고속도로 계획 발표" in rejected[0]
+    assert "구어·인터넷 말투" in FILTER_PROMPT and "context" in VERIFY_PROMPT

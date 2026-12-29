@@ -25,6 +25,8 @@ from app.search.schemas import PeriodStatus, SearchResult
 from app.search.service import SearchService
 from app.search.signals import noise_flags
 
+logger = logging.getLogger(__name__)
+
 MAX_QUERIES = 5
 PER_QUERY_LIMIT = 15
 MAX_ANALYZED = 40
@@ -202,6 +204,10 @@ content_type (하나만):
 
 reaction_evidence: content_type이 REACTION일 때만, 제목 또는 요약에서 반응이 드러난 문장·구절을 글자 그대로 복사한다.
  - 바꿔 쓰거나 요약하거나 새로 만들지 않는다. 그런 구절이 없으면 REACTION으로 판정하지 말고 null로 둔다.
+ - 글에 사실 전달과 평가가 함께 있으면 사실 부분이 아니라 평가·감정·기대·불만이 드러난 부분을 복사한다.
+   예) "대전 보령 고속도로 만든다고 함 ㄹㅇ 40분컷한데" → "40분컷한데" (앞부분 "고속도로 만든다고 함"은 사실 전달)
+ - 커뮤니티·블로그·카페의 구어·인터넷 말투도 반응이다: 냉소("완공까지 10년 ㅋㅋ"), 탄식("어휴"), 단정("노쓸모임"),
+   의문("예타 가능성 있나"), 기대("40분컷", "드디어"). 맞춤법이나 비속어 때문에 반응에서 빼지 않는다.
  - 나쁜 예) 원문 "AI와 드론을 활용해 폭염 대응을 강화한다" → evidence "AI·드론 활용에 대한 기대가 있다" (금지: 원문에 없음)
  - 좋은 예) 원문 "AI·드론 활용은 현장 대응에 도움이 될 것으로 기대한다" → evidence로 그 구절을 그대로 복사
 
@@ -220,6 +226,9 @@ REACTION 최종 검증 (reaction_evidence를 쓰기 전에 반드시 확인):
 
 VERIFY_PROMPT = """
 각 항목은 온라인 글에서 '반응'이라고 뽑은 근거 구절(evidence)이다. 월간 보고서를 쓰는 사람이 자료를 읽으며 하듯 판단한다.
+channel은 글이 나온 채널, context는 그 글의 제목·요약이다. evidence를 context 안에서 읽고 판단한다.
+COMMUNITY·BLOG·CAFE·YOUTUBE·X 글에서 글쓴이가 직접 쓴 평가·기대·냉소·탄식·의문·불만은 외부 인물(시민)의 반응이다.
+구어·인터넷 말투("ㅋㅋ", "어휴", "노쓸모", "40분컷", "언제 되냐")나 비속어가 있어도 반응 여부와는 무관하다.
 
 is_actual_reaction = true: 정책·사업을 추진하는 당사자(지자체, 기업, 담당 부서)가 아닌 외부 인물(시민, 주민, 업계, 노동계,
  전문가, 시민단체, 의원 등)이 그 정책·사안을 평가·기대·우려·비판·요구하거나 체감·경험을 말한 구절.
@@ -229,6 +238,10 @@ is_actual_reaction = false: 법안 통과·계획 발표 같은 사실 서술, �
 예) "충남도, 기금 별도계정·국고보조 확대 요구" → false (정책 당사자의 입장)
 예) "취지는 환영하나 탈석탄의 원칙은 빠졌다" → true (외부 성명의 비판)
 예) "정의로운 전환 지원센터를 조속히 설립해야" → 발언자가 외부 이해관계자이면 true, 정책 당사자이면 false
+예) COMMUNITY "완공 2036년이니 완공까지 10년 ㅋㅋ" → true (일정에 대한 시민의 냉소)
+예) COMMUNITY "위치도 들어오는 기간도 시발이네 ㅋㅋ 이완섭이 일을 잘해?" → true (사업·단체장에 대한 시민의 비판)
+예) COMMUNITY "예타 가능성 있나 근데" → true (사업 실현 가능성에 대한 시민의 의문)
+예) COMMUNITY 기사 제목만 옮긴 글의 "제3차 고속도로 계획 발표" → false (뉴스 제목)
 reason에 한 문장으로 이유를 쓴다. 입력의 모든 result_id에 대해 정확히 하나씩 반환한다.
 """
 
@@ -540,7 +553,8 @@ async def verify_reactions(
     return await _ask_all(
         qwen, VERIFY_PROMPT, candidates,
         lambda todo: {"region": issue.region, "issue": issue.issue,
-                      "items": [{"result_id": r.result_id, "title": r.title, "evidence": evidence[r.result_id]} for r in todo]},
+                      "items": [{"result_id": r.result_id, "channel": r.channel.value, "title": r.title,
+                                 "context": r.snippet[:SNIPPET_CHARS], "evidence": evidence[r.result_id]} for r in todo]},
         EvidenceCheckBatch, lambda out: out.checks, FILTER_BATCH,
     )
 
@@ -669,6 +683,8 @@ async def find_reaction_candidates(
     for r in quoted:
         if not checks[r.result_id].is_actual_reaction:
             reasons[r.result_id] = "verification_rejected"
+            logger.info("  반응 검증 제외 [%s] %s — 인용 '%s' / 이유: %s", r.channel.value, r.title[:40],
+                        evidence[r.result_id][:60], checks[r.result_id].reason[:80])
     discussion = [
         DiscussionPost(result_id=r.result_id, channel=r.channel.value, title=r.title, url=r.original_url or r.url,
                        snippet=r.snippet[:SNIPPET_CHARS], content_type=verdicts[r.result_id].content_type, published_at=r.published_at)
