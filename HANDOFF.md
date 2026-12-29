@@ -10,6 +10,49 @@
 
 PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, Fact Research와 공개 검색 기반 Opinion Analysis 분리, 이슈별 결과의 월간 합성 및 출처 포함 보고서를 요구한다. 기존 월별 키워드 수집·분석, 서술 검수·승인, HWPX 시제품은 재사용 가능성을 조사할 기존 2.0 기능이며 PRD 전체 요구를 이미 충족한다는 뜻은 아니다. 기존 보고서 기준은 [7월 월간 보고서 요구사항](docs/aiporg2/monthly-keyword-report-requirements.md)이다.
 
+## 묶은 이슈 전체 사실 조사: 사실 조사만 하는 실행 (2026-12-29, 맥 전체 테스트 661 통과)
+
+- 근거: SOC 사전 채점에서 AIPORG 누락 사실은 전부 묶음 전체 보도에만 있는 것(20개 사업·33조 8,887억, 보령선 미반영, 완주~세종·태안~안성, 의왕~천안 3복선, 2027 국비 내역).
+- `pipeline start --facts-only`(`start_issue_run(facts_only=True)`, 설정 JSON `facts_only`): plan → 사실 질문·수집 → `fact_synthesize` → 새 단계 `fact_findings`(종합된 핵심 사실·일정을 검수 대상으로 저장, `replace_kinds=("fact",)`). 여론 탐색·반응·코퍼스 파일 없음. `rerun --stage fact_synthesize`가 `fact_findings`도 다시 돌림.
+- 같은 `--group`으로 묶으면 묶은 이슈 결과물·평가 채점에 구성원으로 들어감(사업명 = 그룹 이름, 사실 앞 `[SOC 확충]`).
+- 테스트 `test_research_pipeline.py::test_facts_only_run_saves_facts_without_opinion_stages_and_joins_its_group`.
+- 검수 화면 '새 이슈 실행'에서 백그라운드 시작 가능(`review_view.start_command`, 실행 이름 영문·날짜 검사), 사이드바 '관리 → 전체 테스트 실행'(`test_command`), 로그 `output/research/jobs/admin-*.log`.
+- 실행 예: `caffeinate -i ./.venv/bin/python -m app.research.pipeline start --name soc_all --region 충청남도 --start 2026-11-01 --end 2026-12-25 --issue "SOC 확충" --group "SOC 확충" --facts-only`
+
+## 실행기: 예약된 재시도를 기다리지 않고 종료하던 문제 (2026-12-29, 맥 전체 테스트 661 통과)
+
+- 증상: 일시 오류(429, Ollama ReadTimeout) 뒤 "2초 뒤 재시도"가 예약됐는데 `run_until_idle`이 '처리할 작업 없음'으로 끝나 작업이 FAILED_RETRYABLE로 남음. 12-28 GTX-C(네이버 429), 12-29 서산공항(4개 동시 실행 중 Ollama 600초 시간 초과) 두 번 발생.
+- 수정: `TaskRepository.next_retry_wait_ms()`(활성 실행의 가장 이른 재시도까지 남은 ms, 시도 소진·일시정지 제외), `Worker(sleep=)`와 `run_until_idle(wait_for_retries_s=)` — 준비된 작업이 없고 재시도가 그 안에 예정돼 있으면 기다렸다 이어서 처리. 기본값 0(기존 동작). 파이프라인 CLI(`_drain`)는 `RETRY_WAIT_S=900`.
+- 테스트 `test_orchestration_worker.py`의 재시도 대기 2건.
+- 참고: 동시 실행 4개는 Ollama 대기열로 요청이 600초를 넘을 수 있음 → 반응 재분석은 2개 이하로 돌리는 것이 안전.
+
+## 검수 화면에서 유튜브 수집 → 다시 분석 실행 (2026-12-29, 맥 전체 테스트 661 통과)
+
+- 사용자가 자리를 비운 동안 Claude가 터미널 대신 검수 화면(내장 브라우저, `localhost:8503` 열림 확인)으로 실행하도록 추가. 터미널은 computer use 정책상 입력 불가.
+- `review_view.job_command(python, run_id, youtube_queries=, youtube_require=)`: 유튜브 수집(선택) → `retry` → `rerun --stage reaction_candidates`를 `&&`로 잇는 명령, 모든 값 shell 인용, run id 형식 검사, 유튜브 요청인데 검색어가 없으면 오류.
+- `issue_review.job_panel`: '유튜브 수집 후 다시 분석' 폼(검색어 줄마다, 필수어 쉼표) + 기존 '다시 분석 시작' 버튼이 같은 실행기(`start`, 실행당 1개, 로그 첫 줄에 명령)를 씀. 오래 떠 있던 서버가 새 `review_view`를 못 읽는 문제 때문에 `job_command`가 없으면 모듈을 한 번 다시 읽음.
+- 테스트 `test_research_pipeline.py::test_review_screen_job_command_quotes_every_value`.
+- 12-29 실행(KST 18:52~): 유튜브 GTX-C 영상 76·댓글 432(508건), 충청내륙 45·451(496), 동서횡단 62·144(206), 서산공항 19·80(99) import 후 반응 재분석 4개 동시 진행. 보령~대전은 사용자가 앞서 영상 41·댓글 224 import.
+
+## 커뮤니티 반응이 2차 검증에서 전부 탈락하던 문제 (2026-12-29, 맥 전체 테스트 661 통과)
+
+- 증상: SOC 보령~대전(커뮤니티 6건)·서산공항(6건)이 보완 자료 import 후에도 반응 0건. 1차 판정은 REACTION(각 2·4건)이었으나 전부 `verification_rejected`.
+- 원인: 2차 검증(VERIFY)은 1차가 뽑은 인용구와 제목만 봄. 1차가 "고속도로 만든다고 함" 같은 사실 부분을 인용하면 사실 서술로 탈락. 구어·인터넷 말투("40분컷", "어휴", "ㅋㅋ")에 대한 기준도 없었음.
+- 수정(`app/search/opinion.py`): FILTER_PROMPT — 사실·평가가 섞이면 평가 부분을 인용, 구어·냉소·탄식·의문도 반응(비속어로 제외하지 않음). VERIFY_PROMPT — 채널과 context(제목·요약)를 함께 보고, 커뮤니티·블로그·카페·유튜브·X 글쓴이의 평가·냉소·의문은 시민 반응, 기사 제목만 옮긴 구절은 아님(예시 4개). 검증 입력에 `channel`·`context` 추가(스키마 변경 없음). 탈락 항목은 인용·이유를 INFO 로그로 남김(`logger` 신설).
+- 테스트 `test_opinion_research.py::test_verifier_sees_channel_and_context_and_rejections_are_logged`.
+- 다음: 맥 테스트 → SOC 5개 실행 `rerun --stage reaction_candidates`(프롬프트가 바뀌어 전부) → 평가표 재채점.
+
+## 결과 평가지표·채점기 (2026-12-29, 맥 전체 테스트 661 통과)
+
+- 목적: 로컬(Qwen) 결과가 기존 보고서(7~10월 수작업, 11~12월 GPT SOC 보고서)를 대신할 수 있는지 같은 기준으로 비교. 지표 정의 `docs/aiporg2/evaluation-rubric.md`(baseline v2 §8~9 원칙 계승: 정답지는 특정 보고서가 아니라 이슈별 확인 사실·논점 체크리스트, 추정치는 정답 아님, 근거 없으면 유보가 정답).
+- 체크리스트 `docs/eval/2026-11-12_soc.yaml`: 사실 25(핵심 10·보조 15, origin 표시), 논점 9, 오류 패턴 4(서산공항 예타 통과 오기, 총사업비=확보예산 오인, 고속도로 착공 오기, GTX-C 5차 반영 오기).
+- 채점기 `app/research/evaluation.py`(DB 읽기만, 웹 요청·LLM 없음): 필수어·숫자 정규화 매칭(공백·쉼표 무시, ㎞→km)과 매칭 문장 출력. 대상 두 가지를 같은 체크리스트로 — AIPORG 재료(`material`: 사실·논점·반응 최신 버전, EXCLUDED/SUPERSEDED 제외, `--approved-only`; 집계는 `compute_runs` 저장 없이) / 보고서 마크다운(`score_report`: 번호 장 안의 문장만 본문, [S..]가 붙은 문단·행 전체를 인용으로 인정, 표 머리행 제외, 출처 URL 채널 분류, 7월 목차 블록 존재).
+- 지표: 핵심·보조·가중 사실 재현율, 논점 재현율, 오류 수, 근거 있는 반응(시민/이해관계자), 자료 확인 채널, 근거 없는 여론 서술 비율(보고서), 7월 목차 블록, 기간 밖 사실 표기, 체크리스트 밖 사실(추가 발견 후보).
+- CLI `./.venv/bin/python -m app.research.evaluation --card docs/eval/2026-11-12_soc.yaml --group "SOC 확충" --report GPT=output/eval/soc/gpt_soc_2026-11-12.md --out output/eval/soc` → `scorecard.md/json`.
+- 사전 채점(작업 환경, sqlite 직접 읽기, 검수 전 PENDING 포함): 핵심 사실 AIPORG 8/10 vs GPT 7/10, 보조 6/15 vs 11/15, 논점 7/9 vs 6/9, 오류 0 vs 0, 근거 있는 반응 13(시민 11) vs 비언론 출처 3, GPT 여론 서술의 78%가 출처 표기 없음. AIPORG 누락은 묶음 전체 사실(20개 사업·33조, 보령선, 완주~세종·태안~안성, 의왕~천안 3복선, 국비 내역) → 다음 작업 '묶은 이슈 전체 사실 조사'의 근거.
+- 테스트: `tests_v2/unit/test_research_evaluation.py`(정규화·매칭·가중치·오류 패턴·보고서 문장/인용·채널 분류·재료 채점·카드 중복 id), `test_research_pipeline.py::test_evaluation_reads_run_material_without_writing`. 순수 함수 테스트는 작업 환경에서 통과 확인, 나머지는 맥에서.
+- 남은 것: 10월(3개 이슈)·8·9월(8개 이슈) 체크리스트 작성(해당 월 재실행 필요), 우리 보고서 생성 후 같은 카드로 보고서 대 보고서 비교.
+
 ## 검수 화면 '보완 자료 가져오기' (2026-12-28, 맥 전체 테스트 통과)
 
 - 사용자 결정: X·카페·커뮤니티 보완은 검수 화면(Streamlit)을 Claude 앱 내장 브라우저에서 열어 한 곳에서 이어서 한다(X 로그인은 내장 브라우저에서 사용자가 처음 한 번 직접).

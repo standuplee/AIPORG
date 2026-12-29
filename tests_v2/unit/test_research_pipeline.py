@@ -645,3 +645,103 @@ def test_supplement_panel_data_links_upload_and_status(env) -> None:  # issue_re
     env.repo.requeue(run_id, [TaskStatus.WAITING_USER])
     env.worker(community=None).run_until_idle()
     assert {s["채널"]: s["상태"] for s in review.supplements()}["CAFE"] == "완료"
+
+
+def test_evaluation_reads_run_material_without_writing(env) -> None:  # app/research/evaluation.py
+    from sqlalchemy import func, select
+
+    from app.orchestration.models import research_facts, research_reactions, research_topics
+    from app.research.evaluation import material, score_material
+
+    run_id = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                      explore=ONE_ROUND)
+    env.worker(community=None).run_until_idle()
+
+    def counts():
+        with env.repo.engine.connect() as conn:
+            return [conn.execute(select(func.count()).select_from(t)).scalar() for t in
+                    (research_facts, research_topics, research_reactions)]
+
+    before = counts()
+    data = material(env.repo.engine, [run_id])
+    assert counts() == before  # read only
+    assert len(data["facts"]) == before[0] and len(data["topics"]) == before[1]
+    assert len(data["reactions"]) == before[2] and all(r["url"] for r in data["reactions"])
+    assert data["metrics"]["channels"] and data["out_of_period"] == []
+    card = {"name": "pine", "facts": [{"id": "F1", "level": "core", "text": "x", "all": [data["facts"][0].text[:6]]}],
+            "discussions": [], "errors": []}
+    scored = score_material(card, data)
+    assert scored["fact_recall_core"]["found"] == 1 and scored["reactions"]["with_source"] == len(data["reactions"])
+    assert material(env.repo.engine, [run_id], approved_only=True)["facts"] == []  # nothing approved yet
+
+
+def test_review_screen_job_command_quotes_every_value() -> None:  # issue_review.py 보완 자료 → 백그라운드 작업
+    import shlex
+
+    from app.research.review_view import job_command
+
+    rid = "a" * 32
+    plain = job_command("/v/bin/python", rid)
+    assert plain == (f"/v/bin/python -m app.research.pipeline retry --run-id {rid} && "
+                     f"/v/bin/python -m app.research.pipeline rerun --run-id {rid} --stage reaction_candidates")
+    yt = job_command("/v/bin/python", rid, youtube_queries=["보령 대전 고속도로", "", "x; rm -rf ~"],
+                     youtube_require=[" 보령", ""])
+    first = shlex.split(yt.split(" && ")[0])
+    assert first == ["/v/bin/python", "-m", "app.research.collect.youtube", "--run-id", rid,
+                     "--query", "보령 대전 고속도로", "--query", "x; rm -rf ~", "--require", "보령"]
+    assert yt.endswith(plain)
+    with pytest.raises(ValueError):
+        job_command("/v/bin/python", rid, youtube_queries=["  "])  # asked for YouTube but gave no query
+    with pytest.raises(ValueError):
+        job_command("/v/bin/python", "abc; ls")  # not a run id
+
+
+def test_facts_only_run_saves_facts_without_opinion_stages_and_joins_its_group(env) -> None:
+    from app.research.findings import FindingsRepository
+    from app.research.collect import CollectionRepository
+    from app.research.issue_output import gather_group
+
+    whole = ISSUE.model_copy(update={"issue": "SOC 확충"})
+    umbrella = pipeline.start_issue_run(env.repo, whole, "soc_all", env.out, max_questions=1, with_community=False,
+                                        explore=ONE_ROUND, group="SOC 확충", facts_only=True)
+    project = pipeline.start_issue_run(env.repo, ISSUE, "pine", env.out, max_questions=1, with_community=False,
+                                       explore=ONE_ROUND, group="SOC 확충")
+    env.worker(community=None).run_until_idle()
+
+    stages = Counter(t["stage"] for t in env.repo.tasks(umbrella))
+    assert stages[pipeline.FACT_FINDINGS] == 1 and stages[pipeline.FACT_SYNTHESIZE] == 1
+    assert not {pipeline.OPINION_PLAN_STAGE, pipeline.REACTION_CANDIDATES, pipeline.SAVE_OUTPUTS} & set(stages)
+    status = env.repo.run_status(umbrella)
+    assert status["completed"] == status["total"] and env.repo.run_config(umbrella)["facts_only"] is True
+
+    issue_id = CollectionRepository(env.repo.engine).issue_id(umbrella, "SOC 확충")
+    facts = FindingsRepository(env.repo.engine).current(issue_id, "fact")
+    synth = pipeline._one(env.repo.stage_results(umbrella, pipeline.FACT_SYNTHESIZE), pipeline.FACT_SYNTHESIZE)
+    assert len(facts) == len(synth["fact"]["key_facts"]) + len(synth["fact"]["timeline"]) > 0
+    assert FindingsRepository(env.repo.engine).current(issue_id, "reaction") == []
+
+    data = gather_group(env.repo.engine, [umbrella, project], "SOC 확충", include_pending=True)
+    assert set(data["issue"]["members"]) == {"SOC 확충", ISSUE.issue}
+    assert any(f["project"] == "SOC 확충" for f in data["facts"])
+
+    # rerunning the fact synthesis also refreshes the saved facts
+    assert pipeline.FACT_FINDINGS in pipeline.RERUNNABLE[pipeline.FACT_SYNTHESIZE]
+
+
+def test_review_screen_start_and_test_commands() -> None:  # issue_review.py 새 이슈 실행·관리
+    import shlex
+
+    from app.research.review_view import start_command, test_command
+
+    cmd = start_command("/v/py", name="soc_all", region="충청남도", issue="SOC 확충", start="2026-11-01",
+                        end="2026-12-25", group=" SOC 확충 ", facts_only=True)
+    assert shlex.split(cmd) == ["/v/py", "-m", "app.research.pipeline", "start", "--name", "soc_all", "--region",
+                                "충청남도", "--start", "2026-11-01", "--end", "2026-12-25", "--issue", "SOC 확충",
+                                "--group", "SOC 확충", "--facts-only"]
+    plain = start_command("/v/py", name="x1", region="충청남도", issue="서산공항", start="2026-11-01", end="2026-11-30")
+    assert "--group" not in plain and "--facts-only" not in plain
+    for bad in ({"name": "soc all"}, {"name": "a;rm"}, {"issue": " "}, {"end": "2026-13-01"}, {"start": "2026-12-26"}):
+        args = {"name": "x", "region": "충청남도", "issue": "i", "start": "2026-11-01", "end": "2026-12-25", **bad}
+        with pytest.raises(ValueError):
+            start_command("/v/py", **args)
+    assert shlex.split(test_command("/v/py")) == ["/v/py", "-m", "pytest", "tests_v2", "tests", "-q"]

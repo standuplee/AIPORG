@@ -11,6 +11,7 @@ versioned corrections). The screen itself only lays these rows out.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -139,6 +140,61 @@ def supplement_links(term: str, start: date, end: date) -> list[dict[str, str]]:
         g = quote(f"site:{site} {q} after:{start.isoformat()} before:{until}")
         links.append({"채널": "COMMUNITY", "검색": name, "url": f"https://www.google.com/search?q={g}"})
     return links
+
+
+def job_command(python: str, run_id: str, *, youtube_queries: Optional[list[str]] = None,
+                youtube_require: Optional[list[str]] = None) -> str:
+    """Shell command the review screen runs in the background: optional YouTube collection into the run, then
+    `retry` (clears answered supplement requests) and the reaction rerun. Every value is shell-quoted."""
+
+    import shlex
+
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError(f"not a run id: {run_id!r}")
+    py = shlex.quote(python)
+    steps = []
+    queries = [q.strip() for q in youtube_queries or [] if q.strip()]
+    if youtube_queries is not None and not queries:
+        raise ValueError("유튜브 검색어가 없습니다")
+    if queries:
+        args = " ".join(f"--query {shlex.quote(q)}" for q in queries)
+        args += "".join(f" --require {shlex.quote(r.strip())}" for r in youtube_require or [] if r.strip())
+        steps.append(f"{py} -m app.research.collect.youtube --run-id {run_id} {args}")
+    steps.append(f"{py} -m app.research.pipeline retry --run-id {run_id}")
+    steps.append(f"{py} -m app.research.pipeline rerun --run-id {run_id} --stage reaction_candidates")
+    return " && ".join(steps)
+
+
+def start_command(python: str, *, name: str, region: str, issue: str, start: str, end: str,
+                  group: Optional[str] = None, facts_only: bool = False) -> str:
+    """`pipeline start` for the review screen's new-run button (runs in the background, every value quoted)."""
+
+    import shlex
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name or ""):
+        raise ValueError("실행 이름은 영문·숫자·_- 만 (예: soc_all)")
+    if not (issue or "").strip() or not (region or "").strip():
+        raise ValueError("이슈명과 지역이 필요합니다")
+    for value in (start, end):
+        date.fromisoformat(value)  # ValueError on a bad date
+    if start > end:
+        raise ValueError("시작일이 종료일보다 늦습니다")
+    q = shlex.quote
+    cmd = (f"{q(python)} -m app.research.pipeline start --name {q(name)} --region {q(region.strip())} "
+           f"--start {start} --end {end} --issue {q(issue.strip())}")
+    if group and group.strip():
+        cmd += f" --group {q(group.strip())}"
+    if facts_only:
+        cmd += " --facts-only"
+    return cmd
+
+
+def test_command(python: str) -> str:
+    """The full test suite, for running it from the review screen when no terminal is at hand."""
+
+    import shlex
+
+    return f"{shlex.quote(python)} -m pytest tests_v2 tests -q"
 
 
 class IssueReview:

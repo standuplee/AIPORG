@@ -6,7 +6,6 @@ Reads and writes the research tables in the AIPORG database (DATABASE_URL, defau
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 import time
@@ -18,6 +17,13 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import app.research.review_view as _review_view  # noqa: E402
+
+if not hasattr(_review_view, "start_command"):  # a server started before an update keeps the old module; load the new one
+    import importlib
+
+    importlib.reload(_review_view)
 
 from app.research.review_view import (  # noqa: E402
     AUTHOR_KO,
@@ -169,31 +175,81 @@ def _running(pid_file: Path) -> bool:
 
 
 def job_panel(review: IssueReview) -> None:
-    """Background run of `retry` (clears answered supplement requests) then the reaction rerun; log shown here."""
+    """Background jobs for this run (one at a time): YouTube collection and/or `retry` + reaction rerun; log shown here."""
+
+    from app.research.review_view import job_command
 
     run_id = review.run_id
     jobs = _job_dir(review)
     logs = sorted(jobs.glob(f"rerun-{run_id[:8]}-*.log")) if jobs.exists() else []
     pid_file = jobs / f"rerun-{run_id[:8]}.pid"
     running = pid_file.exists() and _running(pid_file)
-    st.markdown("**가져온 뒤 다시 분석** — 보완 요청 확인(retry) → 반응 다시 분석(rerun reaction_candidates)")
-    if st.button("다시 분석 시작", key=f"job_{run_id}", disabled=running):
+
+    def start(cmd: str, what: str) -> None:
         jobs.mkdir(parents=True, exist_ok=True)
-        py = shlex.quote(sys.executable)
-        cmd = (f"{py} -m app.research.pipeline retry --run-id {run_id} && "
-               f"{py} -m app.research.pipeline rerun --run-id {run_id} --stage reaction_candidates")
         log = jobs / f"rerun-{run_id[:8]}-{time.strftime('%Y%m%d-%H%M%S')}.log"
         with log.open("w", encoding="utf-8") as out:
+            out.write(f"$ {cmd}\n")
+            out.flush()
             proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         pid_file.write_text(str(proc.pid))
-        st.session_state["flash"] = f"다시 분석을 시작함 (로그 {log})"
+        st.session_state["flash"] = f"{what} 시작함 (로그 {log})"
         st.rerun()
+
+    st.markdown("**유튜브 영상·댓글 수집 → 다시 분석** — YouTube Data API(키: .env), 기간은 이 실행의 기간")
+    with st.form(f"yt_{run_id}"):
+        queries = st.text_area("검색어 (한 줄에 하나)", value=review.issue["issue"], key=f"yt_q_{run_id}")
+        require = st.text_input("필수어 (쉼표로 구분, 제목·설명·태그에 하나 이상)", key=f"yt_r_{run_id}")
+        if st.form_submit_button("유튜브 수집 후 다시 분석", disabled=running):
+            try:
+                cmd = job_command(sys.executable, run_id, youtube_queries=queries.splitlines(),
+                                  youtube_require=require.split(","))
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                start(cmd, "유튜브 수집·다시 분석")
+    st.markdown("**가져온 뒤 다시 분석** — 보완 요청 확인(retry) → 반응 다시 분석(rerun reaction_candidates)")
+    if st.button("다시 분석 시작", key=f"job_{run_id}", disabled=running):
+        start(job_command(sys.executable, run_id), "다시 분석")
     if running:
-        st.info("다시 분석 중 — 새로고침하면 로그가 갱신됨")
+        st.info("작업 중 — 새로고침하면 로그가 갱신됨")
     if logs:
         tail = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
         st.caption(f"최근 로그: {logs[-1]}")
+        st.code("\n".join(tail) or "(아직 출력 없음)", language=None)
+
+
+ADMIN_JOBS = ROOT / "output" / "research" / "jobs"
+
+
+def admin_job(label: str, title: str, build) -> None:
+    """A background job that is not tied to one run (tests, new runs): one at a time per label, log shown."""
+
+    pid_file = ADMIN_JOBS / f"admin-{label}.pid"
+    running = pid_file.exists() and _running(pid_file)
+    logs = sorted(ADMIN_JOBS.glob(f"admin-{label}-*.log")) if ADMIN_JOBS.exists() else []
+    if st.button(title, key=f"admin_{label}", disabled=running):
+        try:
+            cmd = build()
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            ADMIN_JOBS.mkdir(parents=True, exist_ok=True)
+            log = ADMIN_JOBS / f"admin-{label}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+            with log.open("w", encoding="utf-8") as out:
+                out.write(f"$ {cmd}\n")
+                out.flush()
+                proc = subprocess.Popen(["/bin/bash", "-c", cmd], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                                        start_new_session=True)
+            pid_file.write_text(str(proc.pid))
+            st.session_state["flash"] = f"{title} 시작함 (로그 {log})"
+            st.rerun()
+    if running:
+        st.info("실행 중 — 새로고침하면 로그가 갱신됨")
+    if logs:
+        tail = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+        st.caption(f"최근 로그: {logs[-1].name}")
         st.code("\n".join(tail) or "(아직 출력 없음)", language=None)
 
 
@@ -387,15 +443,19 @@ def month_page() -> None:
             except ValueError as exc:
                 st.error(f"묶을 수 없음: {exc}")
     with st.expander("새 이슈 실행"):
-        name = st.text_input("이슈명")
-        start = st.text_input("시작일", f"{month}-01")
-        end = st.text_input("종료일", "")
-        if name and end:
-            group = st.text_input("묶을 이슈(선택, 예: SOC 확충)", key="new_group")
-            st.code("./.venv/bin/python -m app.research.pipeline start --name <짧은영문이름> --region 충청남도 "
-                    f"--issue \"{name}\" --start {start} --end {end}" + (f" --group \"{group}\"" if group else ""),
-                    language="bash")
-            st.caption("수집·분석은 길게 걸려서 터미널에서 실행함. 끝나면 이 화면에서 이어서 검수.")
+        from app.research.review_view import start_command
+
+        name = st.text_input("이슈명 (짧은 고유 표현)", key="new_issue")
+        run_name = st.text_input("실행 이름 (영문, 예: soc_all)", key="new_name")
+        region = st.text_input("지역", "충청남도", key="new_region")
+        start = st.text_input("시작일", f"{month}-01", key="new_start")
+        end = st.text_input("종료일", "", key="new_end")
+        group = st.text_input("묶을 이슈(선택, 예: SOC 확충)", key="new_group")
+        facts_only = st.checkbox("사실 조사만 (여론·반응 없음 — 묶은 이슈 전체 사실용)", key="new_facts_only")
+        st.caption("수집·분석은 오래 걸려서 백그라운드로 실행함. 끝나면 이 화면에서 이어서 검수.")
+        admin_job("start", "실행 시작", lambda: start_command(
+            sys.executable, name=run_name, region=region, issue=name, start=start, end=end, group=group,
+            facts_only=facts_only))
 
 
 PAGES = {"1": step_plan, "2": step_collection, "3": step_facts, "4": step_topics, "5": step_reactions, "6": step_metrics, "7": step_output}
@@ -409,6 +469,10 @@ def main() -> None:
     with st.sidebar:
         st.title("이슈 검수")
         st.text_input("검수자", key="reviewer", value=os.environ.get("USER", ""))
+        with st.expander("관리"):
+            from app.research.review_view import test_command
+
+            admin_job("tests", "전체 테스트 실행", lambda: test_command(sys.executable))
         if st.toggle("월별 이슈 목록 보기", value=False):
             st.session_state["view"] = "month"
         else:

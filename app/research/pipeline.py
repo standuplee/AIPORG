@@ -85,11 +85,13 @@ BROWSER_SUPPLEMENT = "browser_supplement"
 COMMUNITY_DATES = "community_dates"
 REACTION_CANDIDATES = "reaction_candidates"
 SAVE_OUTPUTS = "save_outputs"
+FACT_FINDINGS = "fact_findings"  # facts-only runs: save the synthesized facts for review, no opinion stages
 # stages that can be run again over the same collection (new imports, new labels), with what depends on them
 GOOGLE_NEWS_LIMIT = 30  # per query; the feed returns up to ~100 with no paging
 RERUNNABLE = {REACTION_CANDIDATES: [REACTION_CANDIDATES, SAVE_OUTPUTS],
-              FACT_SYNTHESIZE: [FACT_SYNTHESIZE, REACTION_CANDIDATES, SAVE_OUTPUTS]}
+              FACT_SYNTHESIZE: [FACT_SYNTHESIZE, REACTION_CANDIDATES, SAVE_OUTPUTS, FACT_FINDINGS]}
 ISSUE_SCOPE = "issue"
+RETRY_WAIT_S = 900  # a CLI run waits this long for a scheduled retry (backoff caps at 300 s) instead of exiting
 KST = timezone(timedelta(hours=9))
 
 
@@ -103,11 +105,14 @@ def start_issue_run(
     with_community: bool = True,
     explore: Optional[dict[str, Any]] = None,
     group: Optional[str] = None,
+    facts_only: bool = False,
 ) -> str:
     """Create a run with only its plan task; the plan stage adds the rest.
 
     ``group`` names the report issue this run belongs to when one issue is collected as several runs
-    (e.g. SOC 확충 = 보령~대전 고속도로 + 충청내륙철도 + …); see ``issue_output.gather_group``."""
+    (e.g. SOC 확충 = 보령~대전 고속도로 + 충청내륙철도 + …); see ``issue_output.gather_group``.
+    ``facts_only`` runs the fact research alone (no opinion search, reactions or corpus files) — for the facts
+    that only appear in reporting on the whole group, such as the total of all projects or what was left out."""
 
     config = {
         "issue": issue.model_dump(mode="json"),
@@ -120,6 +125,8 @@ def start_issue_run(
     }
     if group and group.strip():
         config["group"] = group.strip()
+    if facts_only:
+        config["facts_only"] = True
     run_id = repo.create_run(config)
     repo.enqueue(run_id, PLAN, ISSUE_SCOPE, {})
     return run_id
@@ -234,7 +241,8 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
             synth = repo.enqueue_on(conn, run_id, FACT_SYNTHESIZE, ISSUE_SCOPE,
                                     {"question_ids": [q.id for q in questions]},
                                     depends_on=[task.id, *question_tasks])
-            repo.enqueue_on(conn, run_id, OPINION_PLAN_STAGE, ISSUE_SCOPE, {}, depends_on=[synth])
+            next_stage = FACT_FINDINGS if cfg.get("facts_only") else OPINION_PLAN_STAGE
+            repo.enqueue_on(conn, run_id, next_stage, ISSUE_SCOPE, {}, depends_on=[synth])
 
         return TaskResult(plan.model_dump(mode="json"), writes=enqueue_downstream)
 
@@ -503,6 +511,25 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
 
         return TaskResult({"found": found.model_dump(mode="json"), "search_log": search_log}, writes=save_findings)
 
+    def fact_findings_stage(task: ClaimedTask) -> TaskResult:
+        """Facts-only runs: the synthesized key facts and timeline become review items, as the reaction stage
+        does for full runs."""
+
+        issue = issue_of(task)
+        synth = _synth(repo, task)
+        fact = FactResearchResult.model_validate(synth["fact"])
+        fact_docs = collection.document_ids(SearchResult.model_validate(r) for r in synth["relevant"])
+        items = fact_findings(fact, fact_docs, issue.start_date, issue.end_date)
+        issue_id = collection.issue_id(task.run_id, issue.issue)
+        saved: dict[str, int] = {}
+
+        def save(conn) -> None:
+            saved.update(findings.save_on(conn, issue_id, items, replace_kinds=("fact",)))
+            logger.info("  검수 대상 저장(사실 조사만): 사실 %d건 (새 버전 %d, 변경 없음 %d, 인용 불일치 제외 %d)",
+                        len(items), saved["new"], saved["unchanged"], saved["excluded"])
+
+        return TaskResult({"facts": len(items)}, writes=save)
+
     def browser_supplement_stage(task: ClaimedTask) -> TaskResult:
         channel = task.payload["channel"]
         imported = ImportRepository(repo.engine).accepted_count(task.run_id, channel)
@@ -547,6 +574,7 @@ def build_handlers(repo: TaskRepository, *, qwen, search, community=None,
         COMMUNITY_DATES: community_dates_stage,
         REACTION_CANDIDATES: reaction_candidates_stage,
         SAVE_OUTPUTS: save_outputs_stage,
+        FACT_FINDINGS: fact_findings_stage,
     }
     return {stage: _transient_as_retryable(handler) for stage, handler in handlers.items()}
 
@@ -715,7 +743,7 @@ def _drain(repo: TaskRepository, run_id: str) -> None:
     qwen, search, community = _services(cfg["with_community"])
     worker = Worker(repo, build_handlers(repo, qwen=qwen, search=search, community=community),
                     worker_id=f"{socket.gethostname()}:{os.getpid()}")
-    worker.run_until_idle()
+    worker.run_until_idle(wait_for_retries_s=RETRY_WAIT_S)
     _print_status(repo, run_id)
 
 
@@ -758,6 +786,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     start.add_argument("--max-questions", type=int, default=None)
     start.add_argument("--no-community", action="store_true")
     start.add_argument("--group", help="보고서에서 이 실행을 묶을 이슈 이름 (예: 'SOC 확충')")
+    start.add_argument("--facts-only", action="store_true",
+                       help="사실 조사만 (여론 탐색·반응 없음) — 묶은 이슈 전체에 걸친 사실(총사업비, 미반영 사업 등)용")
     for name in ("resume", "retry", "status"):
         sub.add_parser(name).add_argument("--run-id", required=True)
     grouping = sub.add_parser("group", help="report this run under a group issue (e.g. 'SOC 확충'); --name '' clears it")
@@ -773,7 +803,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.command == "start":
         issue = IssueInput(region=args.region, start_date=args.start, end_date=args.end, issue=args.issue)
         run_id = start_issue_run(repo, issue, args.name, args.out, max_questions=args.max_questions,
-                                 with_community=not args.no_community, group=args.group)
+                                 with_community=not args.no_community, group=args.group,
+                                 facts_only=args.facts_only)
         print(f"run {run_id} started (resume with: ./.venv/bin/python -m app.research.pipeline resume --run-id {run_id})")
         _drain(repo, run_id)
     elif args.command == "resume":
