@@ -22,6 +22,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - 여섯 번째 생성: 실패 1(시민 반응에 입력에 없는 숫자 6 = 주제 수). 지시문을 한 단어 바꿔 베낀 줄('감성'→'감정')은 12자 앞머리 검사로 못 잡음 → 문장별 `prompt_overlap(문장, instruction) >= 3`도 되풀이로 봄. 서술 앞에 붙은 마크다운 제목 줄 제거. 시민 반응 입력에 `theme_count` 추가.
 - 일곱 번째 생성: 시민 반응이 두 번 모두 STYLE 전체를 바꿔 씀(실패). → 재요청 뒤에도 되풀이면 되풀이 문장만 잘라 40자 이상 남으면 그걸 쓰고, 아니면 `reaction_fallback`(입력의 감성 비율·상위 주제 3개·표본 판단으로 코드가 쓰는 문단, 새 사실·숫자 없음)으로 대체하고 notes에 남김.
 - 여덟 번째 생성: 잘라낸 뒤 남은 것이 느슨하게 바꿔 쓴 규칙 문장('길이는 900자를 넘기지 않음')이라 실패. → `echo_sentence`에 STYLE과 5자 조각 3개 이상·'주세요' 포함 조건 추가(이전 보고서 서술 문장에서 오탐 없음 확인).
+- 보완 자료 붙여넣기(2026-12-29): 내장 브라우저는 파일 업로드 칸에 파일을 넣을 수 없음 → 검수 화면 '보완 자료 가져오기'에 'JSONL 붙여넣기'(자료 이름 + 본문) 추가, 가져오기 성공 시 `output/research/supplements/<이름>.jsonl`로 저장. 이름은 `review_view.paste_name`으로 정리(경로 불가). X 수집: 내장 브라우저 X 로그인 후 검색(최신·인기, since/until)과 글 페이지 답글. X 검색은 몇 분 쓰면 요청 제한("Something went wrong")이 걸리고 15분쯤 뒤 풀림. 답글은 페이지 스크립트 스크롤로는 안 불러와지고 탭 스크롤로 불러와짐.
 - 검수 화면 작업 실행기 `_running`: 끝난 자식 프로세스가 좀비로 남아 '실행 중'으로 보이던 문제 → `waitpid(WNOHANG)`로 회수 후 판정.
 - 테스트 `test_research_reporting.py::test_prompt_echo_is_caught_and_asked_again_and_filler_dropped`, `test_qwen_query_expansion.py::test_chat_passes_repeat_penalty_only_when_asked`.
 

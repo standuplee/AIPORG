@@ -784,3 +784,15 @@ def test_review_screen_report_command() -> None:
         args = {"title": "t", "groups": ["G"], "run_ids": [], "out": "output/report/x", **bad}
         with pytest.raises(ValueError):
             report_command("/v/py", **args)
+
+
+def test_paste_name_is_a_safe_stem() -> None:
+    import pytest
+
+    from app.research.review_view import paste_name
+
+    assert paste_name("x_soc_air") == "x_soc_air"
+    assert paste_name("../../etc/x soc.jsonl") == "x_soc"
+    assert paste_name(" 서산공항 X ") == "서산공항_X"
+    with pytest.raises(ValueError):
+        paste_name(" / ")

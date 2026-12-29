@@ -12,6 +12,7 @@ import time
 from collections import Counter
 from datetime import date
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 import streamlit as st
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app.research.review_view as _review_view  # noqa: E402
 
-if not hasattr(_review_view, "report_command"):  # a server started before an update keeps the old module; load the new one
+if not hasattr(_review_view, "paste_name"):  # a server started before an update keeps the old module; load the new one
     import importlib
 
     importlib.reload(_review_view)
@@ -32,12 +33,14 @@ from app.research.review_view import (  # noqa: E402
     IssueReview,
     month_groups,
     month_overview,
+    paste_name,
     runs,
     supplement_links,
     theme_preview,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+SUPPLEMENTS = ROOT / "output" / "research" / "supplements"
 
 st.set_page_config(page_title="AIPORG 이슈 검수", layout="wide")
 DECISIONS = ["미검토", "승인", "제외", "보류"]
@@ -145,20 +148,35 @@ def supplement_panel(review: IssueReview) -> None:
                              date.fromisoformat(review.issue["end_date"]))
     st.dataframe(pd.DataFrame(links), hide_index=True, use_container_width=True,
                  column_config={"url": st.column_config.LinkColumn("열기", display_text="열기")})
+    def bring_in(text: str, name: str, source: str, keep: Optional[Path] = None) -> None:
+        try:
+            rows = parse_batch(text)
+            results = import_into_run(repository(), run_id, rows, batch_id=batch_id_for(run_id, Path(name).stem, text),
+                                      source=source)
+        except (ValueError, KeyError) as exc:  # bad JSON, or a batch id that belongs to another run
+            st.error(f"가져오지 못함: {exc}")
+            return
+        if keep is not None:  # pasted material has no file of its own: keep one beside the other supplements
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+        counts = Counter(r["status"] for r in results)
+        st.session_state["flash"] = f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        st.rerun()
+
     upload = st.file_uploader("수집 자료 (JSONL·JSON, 필수: platform·content_type·captured_at·collection_method·"
                               "external_id/url·text/title)", type=["jsonl", "json"], key=f"sup_file_{run_id}")
     if upload is not None and st.button("이 실행에 가져오기", key=f"sup_import_{run_id}"):
-        text = upload.getvalue().decode("utf-8")
-        try:
-            rows = parse_batch(text)
-            results = import_into_run(repository(), run_id, rows, batch_id=batch_id_for(run_id, Path(upload.name).stem, text),
-                                      source=f"upload:{upload.name}")
-        except (ValueError, KeyError) as exc:  # bad JSON, or a batch id that belongs to another run
-            st.error(f"가져오지 못함: {exc}")
-        else:
-            counts = Counter(r["status"] for r in results)
-            st.session_state["flash"] = f"{upload.name}: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
-            st.rerun()
+        bring_in(upload.getvalue().decode("utf-8"), upload.name, f"upload:{upload.name}")
+    with st.expander("또는 JSONL 붙여넣기"):
+        name = st.text_input("자료 이름 (output/research/supplements/<이름>.jsonl로 저장)", key=f"sup_name_{run_id}")
+        pasted = st.text_area("JSONL", key=f"sup_paste_{run_id}", height=150)
+        if st.button("붙여넣은 자료 가져오기", key=f"sup_paste_go_{run_id}", disabled=not (pasted.strip() and name.strip())):
+            try:
+                stem = paste_name(name)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                bring_in(pasted, stem, f"paste:{stem}", SUPPLEMENTS / f"{stem}.jsonl")
     job_panel(review)
 
 

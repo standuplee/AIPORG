@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -115,6 +116,16 @@ def documents(engine: Engine, ids: list[str]) -> dict[str, dict[str, Any]]:
 
 COMMUNITY_SITES = (("클리앙", "clien.net"), ("에펨코리아", "fmkorea.com"), ("루리웹", "ruliweb.com"),
                    ("더쿠", "theqoo.net"))
+
+
+def paste_name(name: str) -> str:
+    """A safe file stem for pasted supplement material: letters, digits, '_' and '-' only, never a path."""
+
+    stem = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", Path(name.strip()).name.removesuffix(".jsonl").removesuffix(".json"))
+    stem = stem.strip("_-")
+    if not stem:
+        raise ValueError("자료 이름이 비었음")
+    return stem[:80]
 
 
 def supplement_links(term: str, start: date, end: date) -> list[dict[str, str]]:
