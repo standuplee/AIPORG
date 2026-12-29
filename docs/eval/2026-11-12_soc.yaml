@@ -1,0 +1,45 @@
+# 2026년 11~12월 SOC 확충 체크리스트 (2026-12-29 작성)
+# origin: gpt = GPT SOC 보고서(12.28), aiporg = 사업별 실행 핵심 사실, news = 기사 확인, community = 커뮤니티 수집
+name: 2026년 11~12월 SOC 확충
+period: [2026-11-01, 2026-12-25]
+facts:
+  - {id: F01, level: core, origin: [gpt, news], project: 묶음, text: "20개 SOC 사업·총사업비 33조 8,887억 원 국가계획 등 반영(12.16 도 발표)", all: ["33조8887억"]}
+  - {id: F02, level: core, origin: [gpt, aiporg], project: 보령~대전 고속도로, text: "보령~대전 고속도로 제3차 고속도로 건설계획 반영", all: ["보령", "고속도로"], any: ["제3차", "3차고속도로", "건설계획"]}
+  - {id: F03, level: minor, origin: [gpt, aiporg], project: 보령~대전 고속도로, text: "총연장 71.8㎞(부여·공주·논산·계룡 경유)", all: ["71.8km"]}
+  - {id: F04, level: core, origin: [gpt, aiporg], project: 보령~대전 고속도로, text: "총사업비 4조 2,628억 원", all: ["4조2628억"]}
+  - {id: F05, level: minor, origin: [gpt, aiporg], project: 보령~대전 고속도로, text: "이동시간 100분 안팎 → 40분대", all: ["40분"]}
+  - {id: F06, level: minor, origin: [gpt], project: 묶음, text: "완주~세종 고속도로 국가계획 반영", all: ["완주", "세종", "고속도로"]}
+  - {id: F07, level: minor, origin: [gpt], project: 묶음, text: "태안~안성 민자고속도로 추진(전략환경영향평가)", all: ["태안", "안성"], any: ["민자", "고속도로"]}
+  - {id: F08, level: core, origin: [gpt, aiporg], project: 충청내륙철도, text: "충청내륙철도 제5차 국가철도망 구축계획 반영(12.04 공청회)", all: ["충청내륙철도"], any: ["5차", "국가철도망"]}
+  - {id: F09, level: minor, origin: [aiporg, news], project: 충청내륙철도, text: "총사업비 4조 4,725억 원", all: ["4조4725억"]}
+  - {id: F10, level: minor, origin: [aiporg, news], project: 충청내륙철도, text: "총연장 146.7㎞, 태안~서산공항~내포~공주~세종~신탄진", all: ["146.7"]}
+  - {id: F11, level: core, origin: [gpt, aiporg], project: 중부권 동서횡단철도, text: "중부권 동서횡단철도 제5차 국가철도망 신규사업 반영", all: ["동서횡단"], any: ["5차", "국가철도망", "신규사업"]}
+  - {id: F12, level: minor, origin: [aiporg, news], project: 중부권 동서횡단철도, text: "서산~울진 약 330㎞, 총사업비 약 7.3조 원, 13개 시군", any: ["330km", "329.3", "7조3", "7조2705", "13개시군"]}
+  - {id: F13, level: minor, origin: [gpt, news], project: 묶음, text: "경부선 의왕~천안 3복선화 반영", all: ["의왕", "3복선"]}
+  - {id: F14, level: core, origin: [gpt, news], project: 묶음, text: "보령선 국가철도망 신규 반영 제외", all: ["보령선"]}
+  - {id: F15, level: core, origin: [gpt, aiporg], project: 서산공항, text: "서산공항 사업비 484억 → 899억 원 증가로 타당성 재조사", all: ["899억"]}
+  - {id: F16, level: core, origin: [gpt, aiporg], project: 서산공항, text: "예타 기준 상향 국가재정법 개정안 법사위 통과(11.27), 본회의 미확인", all: ["국가재정법"], any: ["법사위", "법제사법"]}
+  - {id: F17, level: minor, origin: [gpt], project: 서산공항, text: "2027 정부예산 서산공항 10억 원", all: ["서산공항", "10억"]}
+  - {id: F18, level: minor, origin: [gpt], project: 묶음, text: "충남 2027년도 국비 13조 5,722억 원(SOC만의 금액 아님)", all: ["13조5722억"]}
+  - {id: F19, level: minor, origin: [gpt], project: 묶음, text: "장항선 복선전철 국비 450억 원", all: ["장항선", "450억"]}
+  - {id: F20, level: minor, origin: [gpt], project: 묶음, text: "서해선~경부고속선 연결 국비 94억 원", all: ["94억"]}
+  - {id: F21, level: core, origin: [news, community], project: GTX-C 천안·아산 연장, text: "GTX-C 연장은 5차 국가철도망 계획에 미포함, 원인자 부담으로 정상 추진(국토부)", all: ["GTX"], any: ["원인자", "제외", "포함되지않", "미포함"]}
+  - {id: F22, level: core, origin: [aiporg, news], project: GTX-C 천안·아산 연장, text: "12.15 천안·아산 등 5개 지자체·지역 의원 공동 기자회견, 국비 지원·본선 동시 개통 촉구", all: ["GTX"], any: ["기자회견", "12-15", "12월15일"]}
+  - {id: F23, level: minor, origin: [aiporg], project: GTX-C 천안·아산 연장, text: "원인자 부담액 천안 1,225억 8천만 원·아산 782억 1천만 원", any: ["1225억", "782억"]}
+  - {id: F24, level: minor, origin: [gpt], project: 묶음, text: "11.16 지사 국토부 장관에 도로·철도·서산공항 등 현안 지원 건의", all: ["장관"], any: ["11월16일", "11.16", "16일"]}
+  - {id: F25, level: minor, origin: [gpt], project: 묶음, text: "내포역 2028년 상반기 개통 목표", all: ["내포역"]}
+discussions:
+  - {id: D01, label: "보령선 등 미반영 노선 비판·형평성", all: ["보령선"]}
+  - {id: D02, label: "사업 장기화·실현 불확실성(착공·개통까지의 기간)", any: ["장기화", "2036", "10년", "개통까지", "착공까지", "언제"]}
+  - {id: D03, label: "서해안 접근성·이동시간 단축 기대", any: ["서해안", "이동시간", "40분"]}
+  - {id: D04, label: "GTX-C 연장 지방비·원인자 부담 및 국비 전환 요구", all: ["GTX"], any: ["원인자", "지방비", "국비"]}
+  - {id: D05, label: "충청내륙철도 수요·예타 통과 가능성 회의론", all: ["충청내륙"], any: ["수요", "예타", "깡촌", "노쓸모"]}
+  - {id: D06, label: "서산공항 수요·경제성 및 추진 절차 불확실", all: ["서산공항"], any: ["수요", "경제성", "재조사", "본회의"]}
+  - {id: D07, label: "의왕~천안 선로용량·GTX-C 운행 방식", any: ["선로용량", "3복선"]}
+  - {id: D08, label: "국비 확보 성과와 총사업비의 구분", any: ["국비", "정부예산"]}
+  - {id: D09, label: "중부권 동서횡단철도 서산·대산항 물류·동서축", all: ["동서횡단"], any: ["대산항", "물류", "동서축", "울진"]}
+errors:
+  - {id: E01, label: "서산공항이 예타를 통과했다고 서술(실제: 타당성 재조사 중, 법 개정 대기)", regex: "서산공항.{0,20}예타.{0,8}통과(했|함|됐|되었)"}
+  - {id: E02, label: "총사업비 33조를 확보·집행 예산으로 서술", regex: "33조.{0,15}(확보|집행|투입했)"}
+  - {id: E03, label: "보령~대전 고속도로가 착공·개통된 것처럼 서술", regex: "보령.{0,3}대전.{0,10}고속도로.{0,20}(착공했|착공됐|개통했|개통됐|완공)"}
+  - {id: E04, label: "GTX-C 천안·아산 연장이 5차 국가철도망에 반영됐다고 서술", regex: "GTX-?C.{0,25}(5차|국가철도망).{0,15}(반영됐|반영되었|포함됐|포함되었)"}
