@@ -39,8 +39,10 @@ from app.research.metrics import KST
 from app.schemas.common import SchemaBase
 
 REPORT_VERSION = "report-v2"
-SECTION_TOKENS = 900  # cap per narrative answer: an 8B model writing long prose can loop until the timeout
-LIST_TOKENS = 2500
+SECTION_TOKENS = 1400  # cap per narrative answer: an 8B model writing long prose can loop until the timeout
+LIST_TOKENS = 3500
+CUT_OFF = "EOF while parsing"  # the answer hit the cap and its JSON was cut off
+SHORTER = "\n(이전 답이 길어 중간에 잘렸다. 같은 형식으로 더 짧게 쓴다: 문단·항목마다 2~3문장, 인용은 핵심만.)"
 THEME_SAMPLE = 60
 ASSIGN_BATCH = 40
 MAX_THEMES = 8
@@ -468,7 +470,13 @@ class ReportWriter:
             hit = self.cache.cache_get(key)
             if hit is not None:
                 return schema.model_validate(hit)
-        out = await self.llm.chat(system, user, schema, num_predict=tokens)
+        try:
+            out = await self.llm.chat(system, user, schema, num_predict=tokens)
+        except ValueError as exc:
+            if CUT_OFF not in str(exc):
+                raise
+            # a group issue gives long material; ask once more for a shorter answer with more room
+            out = await self.llm.chat(system + SHORTER, user, schema, num_predict=tokens * 2)
         if self.cache is not None:
             self.cache.cache_put(key, model_id=model, prompt_version=REPORT_VERSION, schema_version=schema.__name__,
                                  output=out.model_dump(mode="json"))

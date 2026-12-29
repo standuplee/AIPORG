@@ -177,3 +177,25 @@ def test_a_timeout_marks_one_part_and_a_rerun_reuses_cached_answers() -> None:
     rerun = asyncio.run(build_report(again, [_context()], title="t", cache=cache))
     assert rerun.status == "FINAL"
     assert again.calls == ["SectionDraft"]  # only the part that failed is asked again
+
+
+def test_a_cut_off_answer_is_asked_again_shorter_with_more_room() -> None:
+    from app.research.reporting import SECTION_TOKENS
+
+    class CutOff(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self.asks = []
+
+        async def chat(self, system, user, schema, **kw):
+            self.asks.append((schema.__name__, kw["num_predict"], "더 짧게" in system))
+            if schema is SectionDraft and len([a for a in self.asks if a[0] == "SectionDraft"]) == 1:
+                raise ValueError("Qwen response did not match SectionDraft: Invalid JSON: EOF while parsing a string")
+            return await super().chat(system, user, schema, **kw)
+
+    llm = CutOff()
+    report = asyncio.run(build_report(llm, [_context()], title="t"))
+    sections = [a for a in llm.asks if a[0] == "SectionDraft"]
+    assert sections[0] == ("SectionDraft", SECTION_TOKENS, False)
+    assert sections[1] == ("SectionDraft", SECTION_TOKENS * 2, True)  # shorter, with twice the room
+    assert not any("생성 실패" in p for p in report.problems)
