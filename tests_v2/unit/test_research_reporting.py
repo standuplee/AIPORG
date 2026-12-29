@@ -199,3 +199,6 @@ def test_a_cut_off_answer_is_asked_again_shorter_with_more_room() -> None:
     assert sections[0] == ("SectionDraft", SECTION_TOKENS, False)
     assert sections[1] == ("SectionDraft", SECTION_TOKENS * 2, True)  # shorter, with twice the room
     assert not any("생성 실패" in p for p in report.problems)
+    from app.research.reporting import STYLE
+
+    assert "900자" in STYLE  # narratives are told how long they may be

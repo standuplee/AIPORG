@@ -16,7 +16,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - CLI `--group "SOC 확충"`(반복, `evaluation.group_runs`로 사업별 최신 실행), `--run-id`는 선택이 됨.
 - 검수 화면 월별 목록 '월간 보고서 생성'(`review_view.report_command`: 제목·묶은 이슈·출력 폴더 검사·인용, 기본 `--provisional`) → 백그라운드, 로그 `admin-report-*.log`.
 - 테스트 `test_research_pipeline.py::test_monthly_report_group_context_merges_runs_into_one_issue`, `test_review_screen_report_command`.
-- 첫 생성(12-29 22:16): 서술 4곳(핵심 요약·SOC 논점·반응·종합·채널별 대응)이 답 길이 상한에 걸려 JSON이 잘림(`EOF while parsing`). `SECTION_TOKENS` 900→1400, `LIST_TOKENS` 2500→3500, 잘리면 "더 짧게" 지시와 상한 2배로 한 번 더 요청(`ReportWriter._ask`). 테스트 `test_research_reporting.py::test_a_cut_off_answer_is_asked_again_shorter_with_more_room`. 맥 전체 664 통과.
+- 첫 생성(12-29 22:16): 서술 4곳(핵심 요약·SOC 논점·반응·종합·채널별 대응)이 답 길이 상한에 걸려 JSON이 잘림(`EOF while parsing`). `SECTION_TOKENS` 900→1400, `LIST_TOKENS` 2500→3500, 잘리면 "더 짧게" 지시와 상한 2배로 한 번 더 요청(`ReportWriter._ask`). 테스트 `test_research_reporting.py::test_a_cut_off_answer_is_asked_again_shorter_with_more_room`. 맥 전체 664 통과. 재생성에서도 '논점·반응'이 상한 2배(8,035자)에서 잘림 — 입력은 작았고 모델이 반복하며 길게 씀 → STYLE에 길이 규칙(지시한 문단 수, 전체 900자 이내, 반복 금지) 추가.
 
 ## 묶은 이슈 전체 사실 조사: 사실 조사만 하는 실행 (2026-12-29, 맥 전체 테스트 661 통과)
 
