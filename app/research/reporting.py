@@ -577,8 +577,10 @@ class ReportWriter:
         def tidy(draft: SectionDraft) -> list[str]:
             """Clean the answer in place; the echo is looked for before the style fix rewrites endings."""
 
+            draft.text = re.sub(r"(?m)^\s*#{1,6}\s.*\n?", "", draft.text).strip()  # a heading copied from the report
+            reworded = [x for x in re.split(r"(?<=[.!?。])\s+|\n+", draft.text) if prompt_overlap(x, instruction) >= 3]
             echoed = prompt_echo(draft.text, system) or (
-                ["지시문을 바꿔 쓴 문장"] if any(m in draft.text for m in ECHO_MARKERS) else [])
+                ["지시문을 바꿔 쓴 문장"] if reworded or any(m in draft.text for m in ECHO_MARKERS) else [])
             if echoed and strip_echo(draft.text, system) and len(strip_echo(draft.text, system)) >= 0.5 * len(draft.text):
                 draft.text, echoed = strip_echo(draft.text, system), []  # a stray clause: cut it, keep the rest
             draft.text = drop_repeats(drop_filler(report_style(resolve_aliases(draft.text, aliases or {}))))
@@ -692,7 +694,8 @@ class ReportWriter:
                                         for t in ctx.topics[:6]],
               "stakeholder_statements": payload["stakeholder_statements"][:6]}),
             ("시민 반응", "시민 반응 주제와 감성 분포를 한 문단(4문장 이내)으로 쓴다. 표본 수와 한계를 밝힌다.",
-             {"issue": name, "public_reaction_themes": payload["public_reaction_themes"][:6],
+             {"issue": name, "theme_count": len(payload["public_reaction_themes"]),
+              "public_reaction_themes": payload["public_reaction_themes"][:6],
               "public_sentiment": {k: m["sentiment"]["public"].get(k) for k in ("n", "counts", "ratios", "judgement")}}),
             ("종합", "이 이슈를 한 문단(5문장 이내)으로 종합하고 도정의 과제를 2~3개 제시한다. 입력에 없는 사실을 더하지 않는다.",
              {"issue": name, "topics": [t["topic"] for t in ctx.topics[:6]],

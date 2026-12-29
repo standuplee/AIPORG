@@ -256,3 +256,12 @@ def test_echoed_sentence_is_cut_and_looping_paragraphs_dropped() -> None:
             "[SOC 확충] GTX-C 연장 기대와 철도 수요 부족 비판, 충청내륙철도 비판이 여론 흐름에서 주목받고 있음.\n\n"
             "보령~대전 고속도로는 총연장 71.8km임.")
     assert drop_repeats(loop).count("\n\n") == 1 and "71.8km" in drop_repeats(loop)
+
+
+def test_reworded_instruction_line_is_cut() -> None:
+    from app.research.reporting import prompt_overlap, strip_echo
+
+    instruction = "시민 반응 주제와 감성 분포를 한 문단(4문장 이내)으로 쓴다. 표본 수와 한계를 밝힌다."
+    line = "시민 반응 주제와 감정 분포를 한 문단(4문장 이내)으로 쓴다."
+    assert prompt_overlap(line, instruction) >= 3
+    assert strip_echo(line + " 부정 반응이 47.7%임.", instruction) == "부정 반응이 47.7%임."
