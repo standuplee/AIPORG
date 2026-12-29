@@ -238,6 +238,21 @@ def test_echoed_fact_summary_is_dropped_and_paraphrased_echo_counted() -> None:
     from app.search.synthesizer import SYNTH_PROMPT
 
     echo = "서산공항 관련 이슈의 사실관계를 문서 발췌만으로 정리함. 규칙에 따라 문서에 명시된 내용만을 사용함."
+    meta = "중부권 동서횡단철도 관련 문서를 기반으로 이슈 보고서를 작성함."
     good = "보령~대전 고속도로가 제3차 고속도로 건설계획에 반영되어 이동시간 단축이 전망됨."
-    assert usable_summary(echo) is None and usable_summary(good) == good and usable_summary(None) is None
+    assert usable_summary(echo) is None and usable_summary(meta) is None and usable_summary("이슈: SOC 확충") is None
+    assert usable_summary(good) == good and usable_summary(None) is None
+    assert usable_summary("규칙에 따라 정리함. " + good) == good
     assert prompt_overlap(SYNTH_PROMPT[:200], SYNTH_PROMPT) > 50 and prompt_overlap(good, SYNTH_PROMPT) == 0
+
+
+def test_echoed_sentence_is_cut_and_looping_paragraphs_dropped() -> None:
+    from app.research.reporting import drop_repeats, strip_echo
+
+    system = "채널별 언급량 분포를 두 문단(각 3문장 이내)으로 서술한다."
+    text = "유튜브 비중이 가장 큼. 채널별 언급량 분포를 두 문단으로 서술한다. 커뮤니티는 65건임."
+    assert strip_echo(text, system) == "유튜브 비중이 가장 큼. 커뮤니티는 65건임."
+    loop = ("GTX-C 연장 기대와 철도 수요 부족 비판이 여론에서 두드러졌으며, 충청내륙철도 비판 역시 이슈로 대두되었음.\n\n"
+            "[SOC 확충] GTX-C 연장 기대와 철도 수요 부족 비판, 충청내륙철도 비판이 여론 흐름에서 주목받고 있음.\n\n"
+            "보령~대전 고속도로는 총연장 71.8km임.")
+    assert drop_repeats(loop).count("\n\n") == 1 and "71.8km" in drop_repeats(loop)

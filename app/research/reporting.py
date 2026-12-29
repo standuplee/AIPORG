@@ -250,8 +250,9 @@ def build_group_context(engine: Engine, run_ids: list[str], name: str, *, provis
         if issue_id is None:
             raise LookupError(f"run {run_id} has no collected issue")
         synth = next(iter(repo.stage_results(run_id, "fact_synthesize").values()), {})
-        if usable_summary((synth.get("fact") or {}).get("summary")):
-            summaries.append(f"[{project}] {synth['fact']['summary']}")
+        clean = usable_summary((synth.get("fact") or {}).get("summary"))
+        if clean:
+            summaries.append(f"[{project}] {clean}")
         for kind in rows:
             rows[kind] += [(project, r) for r in findings.current(issue_id, kind) if r["status"] in wanted]
 
@@ -428,17 +429,54 @@ def prompt_overlap(text: str, prompt: str, n: int = 8) -> int:
     return len({body[i:i + n] for i in range(len(body) - n + 1)} & grams)
 
 
-ECHO_MARKERS = ("규칙에 따라", "분석해 보겠", "정리해야 함", "사용해야 함", "문서 발췌")
+ECHO_MARKERS = ("규칙에 따라", "분석해 보겠", "정리해야 함", "사용해야 함", "문서 발췌", "고쳐서 다시", "이전 답의 문제")
+_META = re.compile(r"문서|발췌|규칙|보고서를?\s*작성|사실관계(를|만)?\S*\s*정리|^\s*이슈\s*:")
+_SENT = re.compile(r"(?<=[.!?。다함음됨임])\s+|\n+")
 
 
 def usable_summary(summary: Optional[str]) -> Optional[str]:
-    """The fact synthesis summary, unless the model filled it with its own instructions (seen with qwen3)."""
+    """The fact synthesis summary without the sentences where the model talks about its task (seen with qwen3:
+    "문서를 기반으로 이슈 보고서를 작성함", "규칙에 따라 …"); None when nothing factual is left."""
 
     from app.search.synthesizer import SYNTH_PROMPT
 
-    if not summary or any(m in summary for m in ECHO_MARKERS) or prompt_overlap(summary, SYNTH_PROMPT) >= 3:
+    if not summary:
         return None
-    return summary
+    kept = [x.strip() for x in _SENT.split(summary) if x and x.strip() and not _META.search(x)
+            and not any(m in x for m in ECHO_MARKERS) and prompt_overlap(x, SYNTH_PROMPT) < 3]
+    text = " ".join(kept)
+    return text if len(re.sub(r"\s+", "", text)) >= 30 else None
+
+
+def echo_sentence(sentence: str, system: str) -> bool:
+    return bool(prompt_echo(sentence, system)) or prompt_overlap(sentence, system) >= 3 \
+        or any(m in sentence for m in ECHO_MARKERS)
+
+
+def strip_echo(text: str, system: str) -> str:
+    """Drop the sentences that repeat the instructions, keeping paragraph breaks."""
+
+    paras = []
+    for para in re.split(r"\n\s*\n", text):
+        kept = [x for x in re.split(r"(?<=[.!?。])\s+", para.strip()) if x and not echo_sentence(x, system)]
+        if kept:
+            paras.append(" ".join(kept))
+    return "\n\n".join(paras)
+
+
+def drop_repeats(text: str, share: float = 0.4, n: int = 4) -> str:
+    """Drop paragraphs that mostly repeat an earlier one (the model loops: same paragraph, small changes)."""
+
+    seen: list[set[str]] = []
+    kept = []
+    for para in re.split(r"\n\s*\n", text.strip()):
+        body = re.sub(r"\s+|\[[^\]]*\]", "", para)
+        grams = {body[i:i + n] for i in range(len(body) - n + 1)}
+        if grams and any(len(grams & g) / len(grams) >= share for g in seen):
+            continue
+        seen.append(grams)
+        kept.append(para.strip())
+    return "\n\n".join(kept)
 
 
 FILLER = re.compile(r"^\s*(이상(임|입니다|함)|끝|보고를\s*마침)\.?\s*$")
@@ -540,9 +578,10 @@ class ReportWriter:
             """Clean the answer in place; the echo is looked for before the style fix rewrites endings."""
 
             echoed = prompt_echo(draft.text, system) or (
-                ["지시문을 바꿔 쓴 문장"] if prompt_overlap(draft.text, system) >= 4
-                or any(m in draft.text for m in ECHO_MARKERS) else [])
-            draft.text = drop_filler(report_style(resolve_aliases(draft.text, aliases or {})))
+                ["지시문을 바꿔 쓴 문장"] if any(m in draft.text for m in ECHO_MARKERS) else [])
+            if echoed and strip_echo(draft.text, system) and len(strip_echo(draft.text, system)) >= 0.5 * len(draft.text):
+                draft.text, echoed = strip_echo(draft.text, system), []  # a stray clause: cut it, keep the rest
+            draft.text = drop_repeats(drop_filler(report_style(resolve_aliases(draft.text, aliases or {}))))
             return verify_text(draft.text, allowed, source_ids) + (
                 [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else [])
 
@@ -550,9 +589,10 @@ class ReportWriter:
             draft = await self._ask(system, payload, SectionDraft, tokens=SECTION_TOKENS)
             problems = tidy(draft)
             if problems:
-                retry = system + "\n이전 답의 문제: " + "; ".join(problems) + " — 고쳐서 다시 쓴다."
-                if any(p.startswith("지시문") for p in problems):
-                    retry += " 지시 사항은 본문에 옮겨 쓰지 않고 자료의 내용만 쓴다."
+                listed = [p for p in problems if not p.startswith("지시문")]  # quoting the echo invites it again
+                retry = system + ("\n이전 답의 문제: " + "; ".join(listed) + " — 고친다." if listed else "")
+                if len(listed) < len(problems):
+                    retry += "\n지시 사항은 본문에 옮겨 쓰지 않고 자료의 내용만 쓴다."
                 draft = await self._ask(retry, payload, SectionDraft, tokens=SECTION_TOKENS)
                 problems = tidy(draft)
         except Exception as exc:  # timeout, cut-off JSON: keep the rest of the report, mark this part
@@ -828,11 +868,14 @@ async def build_report(llm, contexts: list[IssueContext], *, title: str, chart_d
         report.add("note", "잠정본: 검수 전(PENDING) 사실·논점·반응을 포함함. 검수 후 다시 생성해야 확정됨.")
     summary_payload = {"issues": [{"issue": c.issue["issue"], "total_posts": c.metrics["total_posts"],
                                    "total_comments": c.metrics["total_comments"], "fact_summary": c.summary,
+                                   "key_facts": [{"date": f["date"], "text": f["text"][:120], "source_ids": f["source_ids"][:2]}
+                                                 for f in c.facts if f["period"] in ("IN_PERIOD", "UNKNOWN")][:8],
                                    "top_topics": [t["topic"] for t in c.topics[:3]],
                                    "public_themes": [t["name"] for t in themes[c.run_id][0][:3]]} for c in contexts]}
     report.add("h2", "핵심 요약")
     report.add("p", await writer._section(report, "핵심 요약", (
-        "보고서 첫 장의 핵심 요약을 한 문단(4~6문장)으로 쓴다. 이슈별 핵심 현황과 여론 흐름만 담는다."),
+        "보고서 첫 장의 핵심 요약을 한 문단(4~6문장)으로 쓴다. key_facts의 정책 사실 2~3개(출처 id 포함)와 "
+        "public_themes의 여론 흐름을 담고, 같은 내용을 되풀이하지 않는다."),
         summary_payload, every_source))
 
     for n, ctx in enumerate(contexts, 1):
