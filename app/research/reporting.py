@@ -449,7 +449,10 @@ def usable_summary(summary: Optional[str]) -> Optional[str]:
 
 
 def echo_sentence(sentence: str, system: str) -> bool:
+    """A sentence that restates the instructions; the style rules come back loosely reworded ('900자를 넘기지 않음')."""
+
     return bool(prompt_echo(sentence, system)) or prompt_overlap(sentence, system) >= 3 \
+        or prompt_overlap(sentence, STYLE, 5) >= 3 or "주세요" in sentence \
         or any(m in sentence for m in ECHO_MARKERS)
 
 

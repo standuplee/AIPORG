@@ -277,3 +277,11 @@ def test_reaction_fallback_uses_only_input_numbers() -> None:
     assert text.startswith("시민 반응 352건 기준 부정 47.7%, 중립 33.0%, 긍정 19.3%")
     assert "GTX-C 연장 기대(66건)" in text and numbers_in(text) <= numbers_in(str(part))
     assert reaction_fallback({"public_sentiment": {"n": 0}}) is None
+
+
+def test_loosely_reworded_style_rules_are_cut() -> None:
+    from app.research.reporting import STYLE, strip_echo
+
+    text = ("공공기관 보고서체로 작성해 주세요. 숫자는 그대로 쓴다(반올림 금지). 출처: 사실은 [S3]처럼 붙임. "
+            "길이는 900자를 넘기지 않음. 부정 반응이 47.7%로 가장 많음.")
+    assert strip_echo(text, STYLE + "시민 반응을 쓴다.") == "부정 반응이 47.7%로 가장 많음."
