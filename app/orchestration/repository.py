@@ -246,6 +246,20 @@ class TaskRepository:
                                 .order_by(research_tasks.c.created_at_ms, research_tasks.c.id)).mappings().all()
         return [dict(r) for r in rows]
 
+    def next_retry_wait_ms(self) -> Optional[int]:
+        """How long until the earliest scheduled retry of an active run is due (0 if already due), or None.
+
+        A worker that finds nothing ready uses this to wait for a retry instead of exiting with work left."""
+
+        t = research_tasks
+        with self._engine.connect() as conn:
+            due = conn.execute(select(func.min(t.c.next_retry_at_ms)).where(
+                t.c.status == TaskStatus.FAILED_RETRYABLE.value, t.c.next_retry_at_ms.is_not(None),
+                t.c.attempt < t.c.max_attempts,
+                t.c.run_id.in_(select(research_runs.c.id).where(research_runs.c.status == RunStatus.ACTIVE.value)),
+            )).scalar()
+        return None if due is None else max(0, due - self._clock())
+
     def claim(self, worker_id: str, lease_seconds: int) -> Optional[ClaimedTask]:
         """Atomically lease one ready task, or return None.
 

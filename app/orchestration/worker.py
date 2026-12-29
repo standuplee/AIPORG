@@ -65,6 +65,7 @@ class Worker:
         lease_seconds: int = 120,
         heartbeat_seconds: float = 30.0,
         rng: Callable[[], float] = random.random,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if heartbeat_seconds >= lease_seconds:
             raise ValueError("heartbeat must be shorter than the lease")
@@ -74,6 +75,7 @@ class Worker:
         self._lease_seconds = lease_seconds
         self._heartbeat_seconds = heartbeat_seconds
         self._rng = rng
+        self._sleep = sleep
 
     def run_once(self) -> bool:
         """Process one ready task. Returns False when nothing is ready."""
@@ -125,12 +127,23 @@ class Worker:
         status = self._repo.run_status(run_id)
         return f"전체 {status['completed']}/{status['total']} 완료"
 
-    def run_until_idle(self, max_tasks: Optional[int] = None) -> int:
+    def run_until_idle(self, max_tasks: Optional[int] = None, *, wait_for_retries_s: float = 0.0) -> int:
+        """Process ready tasks until none is left. With ``wait_for_retries_s``, a retry scheduled within that many
+        seconds is waited for instead of ending with the task still FAILED_RETRYABLE (e.g. after a timeout)."""
+
         done = 0
         while max_tasks is None or done < max_tasks:
-            if not self.run_once():
+            if self.run_once():
+                done += 1
+                continue
+            wait_ms = self._repo.next_retry_wait_ms() if wait_for_retries_s > 0 else None
+            if wait_ms is None:
                 break
-            done += 1
+            if wait_ms > wait_for_retries_s * 1000:
+                logger.info("■ 다음 재시도가 %.0f초 뒤라 기다리지 않음 (resume으로 이어서 실행)", wait_ms / 1000)
+                break
+            logger.info("⏳ 재시도 예약된 작업 대기 %.0f초", wait_ms / 1000)
+            self._sleep(wait_ms / 1000 + 0.05)
         logger.info("■ 처리할 작업 없음 (이번 실행 %d건 처리)", done)
         return done
 

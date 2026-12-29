@@ -235,3 +235,55 @@ def test_worker_logs_start_completion_and_failure(tmp_path: Path, caplog) -> Non
     assert "▶ fetch:ok 시작 (시도 1/3)" in text
     assert "✔ fetch:ok 완료" in text
     assert "✖ boom:bad 실패" in text and "ValueError: 깨짐" in text
+
+
+def test_worker_waits_for_a_scheduled_retry_instead_of_exiting(tmp_path: Path) -> None:
+    """A timeout schedules a retry seconds later; a CLI run used to exit at once and leave it FAILED_RETRYABLE."""
+
+    def flaky(fails: int, retry_after: float):
+        seen = Counter()
+
+        def handler(task):
+            seen[task.scope_key] += 1
+            if seen[task.scope_key] <= fails:
+                raise RetryableError("ReadTimeout", retry_after_s=retry_after)
+            return TaskResult({"ok": True})
+        return handler
+
+    repo, clock = _setup(tmp_path)
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock.advance(int(seconds * 1000))
+
+    run_id = repo.create_run({})
+    task_id = repo.enqueue(run_id, "fetch", "doc0", {})
+    worker = Worker(repo, {"fetch": flaky(1, 10)}, worker_id="a", rng=lambda: 0.0, sleep=sleep)
+    assert worker.run_until_idle(wait_for_retries_s=60) == 2  # failed attempt + retry
+    assert repo.get_task(task_id)["status"] == TaskStatus.COMPLETED.value
+    assert len(slept) == 1 and 10 <= slept[0] < 11 and repo.next_retry_wait_ms() is None
+
+    # without waiting (the default) or when the retry is further away than the wait, it stops as before
+    for wait, retry_after in ((0.0, 10), (5.0, 10)):
+        (tmp_path / f"w{wait}").mkdir()
+        repo2, clock2 = _setup(tmp_path / f"w{wait}")
+        run2 = repo2.create_run({})
+        t2 = repo2.enqueue(run2, "fetch", "doc0", {})
+        Worker(repo2, {"fetch": flaky(1, retry_after)}, worker_id="a", rng=lambda: 0.0,
+               sleep=lambda s: pytest.fail("slept")).run_until_idle(wait_for_retries_s=wait)
+        assert repo2.get_task(t2)["status"] == TaskStatus.FAILED_RETRYABLE.value
+        assert repo2.next_retry_wait_ms() == 10_000
+
+
+def test_next_retry_wait_ignores_paused_runs_and_spent_attempts(tmp_path: Path) -> None:
+    repo, clock = _setup(tmp_path)
+    run_id = repo.create_run({})
+    repo.enqueue(run_id, "fetch", "doc0", {})
+    task = repo.claim("a", 120)
+    repo.fail(task.id, task.lease_token, "429", retry_delay_ms=5_000)
+    assert repo.next_retry_wait_ms() == 5_000
+    clock.advance(7_000)
+    assert repo.next_retry_wait_ms() == 0  # already due
+    repo.pause_run(run_id)
+    assert repo.next_retry_wait_ms() is None
