@@ -596,6 +596,7 @@ class ReportWriter:
 
         allowed = numbers_in(json.dumps(payload, ensure_ascii=False))
         system = STYLE + instruction
+        no_background = "BACKGROUND" not in json.dumps(payload, ensure_ascii=False)
 
         def tidy(draft: SectionDraft) -> list[str]:
             """Clean the answer in place; the echo is looked for before the style fix rewrites endings."""
@@ -607,6 +608,8 @@ class ReportWriter:
             if echoed and strip_echo(draft.text, system) and len(strip_echo(draft.text, system)) >= 0.5 * len(draft.text):
                 draft.text, echoed = strip_echo(draft.text, system), []  # a stray clause: cut it, keep the rest
             draft.text = drop_repeats(drop_filler(report_style(resolve_aliases(draft.text, aliases or {}))))
+            if no_background:  # the model tags every sentence [맥락] when it is given no BACKGROUND fact at all
+                draft.text = re.sub(r"\[맥락\]\s*", "", draft.text)
             return verify_text(draft.text, allowed, source_ids) + (
                 [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else [])
 

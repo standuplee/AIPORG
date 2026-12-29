@@ -285,3 +285,16 @@ def test_loosely_reworded_style_rules_are_cut() -> None:
     text = ("공공기관 보고서체로 작성해 주세요. 숫자는 그대로 쓴다(반올림 금지). 출처: 사실은 [S3]처럼 붙임. "
             "길이는 900자를 넘기지 않음. 부정 반응이 47.7%로 가장 많음.")
     assert strip_echo(text, STYLE + "시민 반응을 쓴다.") == "부정 반응이 47.7%로 가장 많음."
+
+
+def test_background_tag_dropped_when_input_has_no_background_fact() -> None:
+    from app.research.reporting import Report, ReportWriter
+
+    class Tag(FakeLLM):
+        async def chat(self, system, user, schema, **kw):
+            return SectionDraft(text="[맥락] 보령~대전 고속도로가 계획에 반영됨 [S1].", claim_source_ids=["S1"])
+
+    writer, report = ReportWriter(Tag()), Report("t")
+    plain = asyncio.run(writer._section(report, "요약", "요약을 쓴다.", {"facts": [{"period": "IN_PERIOD"}]}, ["S1"]))
+    kept = asyncio.run(writer._section(report, "현황", "현황을 쓴다.", {"facts": [{"period": "BACKGROUND"}]}, ["S1"]))
+    assert not plain.startswith("[맥락]") and kept.startswith("[맥락]")
