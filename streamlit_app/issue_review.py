@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app.research.review_view as _review_view  # noqa: E402
 
-if not hasattr(_review_view, "paste_name"):  # a server started before an update keeps the old module; load the new one
+if not hasattr(_review_view, "is_job_command"):  # a server started before an update keeps the old module; load the new one
     import importlib
 
     importlib.reload(_review_view)
@@ -32,6 +32,7 @@ from app.research.review_view import (  # noqa: E402
     STEPS,
     IssueReview,
     month_groups,
+    is_job_command,
     month_overview,
     paste_name,
     runs,
@@ -202,7 +203,11 @@ def _running(pid_file: Path) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
-    return True
+    try:  # after a server restart the number may belong to another process: only our own job command counts
+        shown = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return is_job_command(shown)
 
 
 def job_panel(review: IssueReview) -> None:
@@ -478,11 +483,14 @@ def month_page() -> None:
 
         title = st.text_input("제목", f"{month[:4]}년 {int(month[5:7])}월 충청남도 온라인 여론분석 보고서", key="rep_title")
         chosen = st.multiselect("묶은 이슈", sorted(groups), default=sorted(groups), key="rep_groups")
+        grouped = {m["run_id"] for members in groups.values() for m in members}
+        singles = {f"{i['issue']} · {i['run_id'][:8]}": i["run_id"] for i in issues if i["run_id"] not in grouped}
+        picked = st.multiselect("개별 실행 (묶지 않은 이슈)", list(singles), key="rep_runs")
         out_dir = st.text_input("출력 폴더", f"output/report/{month}", key="rep_out")
         provisional = st.checkbox("검수 전 항목 포함 (DRAFT)", value=True, key="rep_prov")
         st.caption("Qwen이 서술·주제 이름·과제 표를 쓰고 숫자·표·차트는 코드가 만듦. 결과: report.md / report.html")
         admin_job("report", "보고서 생성", lambda: report_command(
-            sys.executable, title=title, groups=chosen, run_ids=[], out=out_dir,
+            sys.executable, title=title, groups=chosen, run_ids=[singles[k] for k in picked], out=out_dir,
             provisional=provisional))
     with st.expander("새 이슈 실행"):
         from app.research.review_view import start_command

@@ -796,3 +796,20 @@ def test_paste_name_is_a_safe_stem() -> None:
     assert paste_name(" 서산공항 X ") == "서산공항_X"
     with pytest.raises(ValueError):
         paste_name(" / ")
+
+
+def test_report_command_for_one_ungrouped_run() -> None:
+    from app.research.review_view import report_command
+
+    run = "d72c5a3aa03d4a85b9661d28f6b0e5d6"
+    cmd = report_command("py", title="공공기관 이전", groups=[], run_ids=[run], out="output/report/2026-11-12_pubinst")
+    assert cmd.endswith(f"--run-id {run} --provisional") and "--group" not in cmd
+
+
+def test_job_command_recognised_by_its_command_line() -> None:
+    from app.research.review_view import is_job_command
+
+    assert is_job_command("/bin/bash -c /Users/x/.venv/bin/python3.12 -m app.research.reporting --title t")
+    assert is_job_command("/bin/bash -c py -m pytest tests_v2 tests -q")
+    assert not is_job_command("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")
+    assert not is_job_command("")

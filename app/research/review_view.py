@@ -222,6 +222,12 @@ def report_command(python: str, *, title: str, groups: list[str], run_ids: list[
     return cmd + (" --provisional" if provisional else "")
 
 
+def is_job_command(command_line: str) -> bool:
+    """Whether a process command line (``ps -o command=``) is one of the review screen's background jobs."""
+
+    return bool(re.search(r"-m (app\.research\.|app\.search\.|pytest)", command_line or ""))
+
+
 def test_command(python: str) -> str:
     """The full test suite, for running it from the review screen when no terminal is at hand."""
 
