@@ -202,3 +202,32 @@ def test_a_cut_off_answer_is_asked_again_shorter_with_more_room() -> None:
     from app.research.reporting import STYLE
 
     assert "900자" in STYLE  # narratives are told how long they may be
+
+
+def test_prompt_echo_is_caught_and_asked_again_and_filler_dropped() -> None:
+    from app.research.reporting import STYLE, drop_filler, prompt_echo
+
+    assert prompt_echo("문체: 공공기관 보고서체로 '~함'으로 끝맺는다. 보령 고속도로가 반영됨 [S1].", STYLE)
+    assert prompt_echo("보령~대전 고속도로가 제3차 계획에 반영됨 [S1]. 이동시간 단축 기대가 나타남.", STYLE) == []
+    assert drop_filler("반영됨 [S1].\n\n이상임.\n\n 이상입니다 ") == "반영됨 [S1]."
+
+    class Echo(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self.systems, self.penalties = [], []
+
+        async def chat(self, system, user, schema, **kw):
+            self.penalties.append(kw.get("repeat_penalty"))
+            if schema is SectionDraft:
+                self.systems.append(system)
+                if len(self.systems) == 1:  # first answer copies the style rules into the text
+                    return SectionDraft(text="근거: 입력으로 받은 자료만 사용한다. 피해 체감이 확산됨 [S1].",
+                                        claim_source_ids=["S1"])
+            return await super().chat(system, user, schema, **kw)
+
+    llm = Echo()
+    report = asyncio.run(build_report(llm, [_context()], title="t"))
+    assert "지시 사항은 본문에 옮겨 쓰지 않고" in llm.systems[1]  # the re-ask names the problem
+    assert all(p == 1.15 for p in llm.penalties)  # report prose is asked with a repeat penalty
+    assert "입력으로 받은 자료만" not in render_markdown(report)
+    assert not any("지시문" in p for p in report.problems)

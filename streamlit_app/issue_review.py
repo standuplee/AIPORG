@@ -167,9 +167,22 @@ def _job_dir(review: IssueReview) -> Path:
 
 
 def _running(pid_file: Path) -> bool:
+    """Whether the job is still running. A finished job started by this server stays a zombie until reaped,
+    and a zombie still answers kill(pid, 0) — so reap it first."""
+
     try:
-        os.kill(int(pid_file.read_text()), 0)
+        pid = int(pid_file.read_text())
     except (OSError, ValueError):
+        return False
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            return False  # it finished; now reaped
+    except ChildProcessError:
+        pass  # started by an earlier server process
+    try:
+        os.kill(pid, 0)
+    except OSError:
         return False
     return True
 

@@ -77,7 +77,7 @@ class QwenQueryExpansionService:
 
     async def chat(
         self, system: str, user: str, schema: type[BaseModel], *, num_ctx: int | None = None,
-        num_predict: int | None = None,
+        num_predict: int | None = None, repeat_penalty: float | None = None,
     ) -> Any:
         body = {
             "model": self.model,
@@ -87,7 +87,9 @@ class QwenQueryExpansionService:
             # Ollama's default context window is small and silently truncates long prompts.
             # num_predict caps the answer: a small model writing long prose can loop until the timeout
             "options": {"temperature": 0.2, **({"num_ctx": num_ctx} if num_ctx else {}),
-                        **({"num_predict": num_predict} if num_predict else {})},
+                        **({"num_predict": num_predict} if num_predict else {}),
+                        # long Korean prose from a small model can loop on the same phrase; penalise repeats
+                        **({"repeat_penalty": repeat_penalty} if repeat_penalty else {})},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},

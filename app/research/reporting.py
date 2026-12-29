@@ -41,6 +41,7 @@ from app.schemas.common import SchemaBase
 REPORT_VERSION = "report-v2"
 SECTION_TOKENS = 1400  # cap per narrative answer: an 8B model writing long prose can loop until the timeout
 LIST_TOKENS = 3500
+REPEAT_PENALTY = 1.15  # report prose only; extraction answers are short and keep the default
 CUT_OFF = "EOF while parsing"  # the answer hit the cap and its JSON was cut off
 SHORTER = "\n(이전 답이 길어 중간에 잘렸다. 같은 형식으로 더 짧게 쓴다: 문단·항목마다 2~3문장, 인용은 핵심만.)"
 THEME_SAMPLE = 60
@@ -405,6 +406,28 @@ def resolve_aliases(text: str, aliases: dict[str, list[str]]) -> str:
     return _ALIAS.sub(swap, text)
 
 
+def prompt_echo(text: str, system: str, *, min_chars: int = 12) -> list[str]:
+    """Clauses of the instructions that reappear in the answer: the model copied its prompt into the report
+    (seen with qwen3:30b-a3b, which then loops until the length cap)."""
+
+    body = re.sub(r"\s+", "", text)
+    found = []
+    for clause in re.split(r"[\n.:]|(?<=다)\s", system):
+        key = re.sub(r"\s+", "", clause).strip("-·()'\"")
+        if len(key) >= min_chars and key[:min_chars] in body:
+            found.append(clause.strip()[:40])
+    return found
+
+
+FILLER = re.compile(r"^\s*(이상(임|입니다|함)|끝|보고를\s*마침)\.?\s*$")
+
+
+def drop_filler(text: str) -> str:
+    """Paragraphs that only close the answer ("이상임.") carry nothing for a report."""
+
+    return "\n\n".join(p for p in text.split("\n\n") if p.strip() and not FILLER.match(p.strip()))
+
+
 def verify_text(text: str, allowed_numbers: set[str], source_ids: Iterable[str]) -> list[str]:
     problems = []
     foreign = sorted({t for t in _ANY_TAG.findall(text) if not _CITE.fullmatch(t)})
@@ -472,12 +495,13 @@ class ReportWriter:
             if hit is not None:
                 return schema.model_validate(hit)
         try:
-            out = await self.llm.chat(system, user, schema, num_predict=tokens)
+            out = await self.llm.chat(system, user, schema, num_predict=tokens, repeat_penalty=REPEAT_PENALTY)
         except ValueError as exc:
             if CUT_OFF not in str(exc):
                 raise
             # a group issue gives long material; ask once more for a shorter answer with more room
-            out = await self.llm.chat(system + SHORTER, user, schema, num_predict=tokens * 2)
+            out = await self.llm.chat(system + SHORTER, user, schema, num_predict=tokens * 2,
+                                      repeat_penalty=REPEAT_PENALTY)
         if self.cache is not None:
             self.cache.cache_put(key, model_id=model, prompt_version=REPORT_VERSION, schema_version=schema.__name__,
                                  output=out.model_dump(mode="json"))
@@ -489,15 +513,24 @@ class ReportWriter:
 
         allowed = numbers_in(json.dumps(payload, ensure_ascii=False))
         system = STYLE + instruction
+
+        def tidy(draft: SectionDraft) -> list[str]:
+            """Clean the answer in place; the echo is looked for before the style fix rewrites endings."""
+
+            echoed = prompt_echo(draft.text, system)
+            draft.text = drop_filler(report_style(resolve_aliases(draft.text, aliases or {})))
+            return verify_text(draft.text, allowed, source_ids) + (
+                [f"지시문 되풀이: '{echoed[0]}' 등 {len(echoed)}곳"] if echoed else [])
+
         try:
             draft = await self._ask(system, payload, SectionDraft, tokens=SECTION_TOKENS)
-            draft.text = report_style(resolve_aliases(draft.text, aliases or {}))
-            problems = verify_text(draft.text, allowed, source_ids)
+            problems = tidy(draft)
             if problems:
-                draft = await self._ask(system + "\n이전 답의 문제: " + "; ".join(problems) + " — 고쳐서 다시 쓴다.",
-                                        payload, SectionDraft, tokens=SECTION_TOKENS)
-                draft.text = report_style(resolve_aliases(draft.text, aliases or {}))
-                problems = verify_text(draft.text, allowed, source_ids)
+                retry = system + "\n이전 답의 문제: " + "; ".join(problems) + " — 고쳐서 다시 쓴다."
+                if any(p.startswith("지시문") for p in problems):
+                    retry += " 지시 사항은 본문에 옮겨 쓰지 않고 자료의 내용만 쓴다."
+                draft = await self._ask(retry, payload, SectionDraft, tokens=SECTION_TOKENS)
+                problems = tidy(draft)
         except Exception as exc:  # timeout, cut-off JSON: keep the rest of the report, mark this part
             report.problems.append(f"{label}: 생성 실패 ({type(exc).__name__})")
             return f"※ {label} 생성 실패({type(exc).__name__}) — 다시 실행하면 이 부분만 새로 요청함"
@@ -586,16 +619,17 @@ class ReportWriter:
         brief_facts = [{"id": f["id"], "date": f["date"], "text": f["text"][:150], "period": f["period"],
                         "source_ids": f["source_ids"][:3]} for f in facts_in[:14]]
         parts = [
-            ("현황", "이슈 개요와 정책 추진 현황을 1~2개 문단으로 쓴다. 사실마다 출처 id를 붙인다.",
+            ("현황", "이슈 개요와 정책 추진 현황을 한 문단(5문장 이내)으로 쓴다. 사실마다 출처 id를 붙인다.",
              {"issue": name, "period": m["period"], "fact_summary": (ctx.summary or "")[:600], "facts": brief_facts,
               "news_posts": payload["news_posts"]}),
-            ("논점·반응", "주요 논점과 시민 반응을 1~2개 문단으로 쓴다. 시민 반응 주제와 이해관계자 입장을 구분한다.",
+            ("논점", "주요 논점과 이해관계자 입장을 한 문단(4문장 이내)으로 쓴다. 이해관계자 발언은 여론이 아니다.",
              {"issue": name, "topics": [{"topic": t["topic"], "summary": t["summary"][:150], "documents": t["documents"]}
                                         for t in ctx.topics[:6]],
-              "public_reaction_themes": payload["public_reaction_themes"][:6],
-              "stakeholder_statements": payload["stakeholder_statements"][:6],
+              "stakeholder_statements": payload["stakeholder_statements"][:6]}),
+            ("시민 반응", "시민 반응 주제와 감성 분포를 한 문단(4문장 이내)으로 쓴다. 표본 수와 한계를 밝힌다.",
+             {"issue": name, "public_reaction_themes": payload["public_reaction_themes"][:6],
               "public_sentiment": {k: m["sentiment"]["public"].get(k) for k in ("n", "counts", "ratios", "judgement")}}),
-            ("종합", "이 이슈를 한 문단으로 종합하고 도정의 과제를 2~3개 제시한다. 입력에 없는 사실을 더하지 않는다.",
+            ("종합", "이 이슈를 한 문단(5문장 이내)으로 종합하고 도정의 과제를 2~3개 제시한다. 입력에 없는 사실을 더하지 않는다.",
              {"issue": name, "topics": [t["topic"] for t in ctx.topics[:6]],
               "public_themes": [t["name"] for t in themes[:6]],
               "facts": [f["text"][:100] for f in facts_in if f["period"] == "IN_PERIOD"][:8]}),
@@ -784,7 +818,7 @@ async def build_report(llm, contexts: list[IssueContext], *, title: str, chart_d
         [CHANNEL_KO.get(c["channel"], c["channel"]), STATUS_KO.get(c["status"], c["status"]), str(c["posts"]),
          "-" if c["share"] is None else f"{c['share']}%", str(c["comments"]), str(c["held_undated"])] for c in channels])
     report.add("p", await writer._section(report, "채널 서술", (
-        "채널별 언급량 분포를 두 문단으로 서술한다. 비중이 큰 채널부터 무엇이 주로 언급됐는지 쓰고, 미수집·접근 불가 채널은 "
+        "채널별 언급량 분포를 두 문단(각 3문장 이내)으로 서술한다. 비중이 큰 채널부터 무엇이 주로 언급됐는지 쓰고, 미수집·접근 불가 채널은 "
         "0건이 아니라 수집 한계임을 밝힌다. 채널별 수집 방식이 달라 상대 지표임을 끝에 덧붙인다."),
         {"채널": [{"채널": CHANNEL_KO.get(c["channel"], c["channel"]), "수집 상태": STATUS_KO.get(c["status"], c["status"]),
                   "게시물": c["posts"], "비중(%)": c["share"], "댓글": c["comments"], "게시일 미상 제외": c["held_undated"]}

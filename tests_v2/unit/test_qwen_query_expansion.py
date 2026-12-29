@@ -253,3 +253,18 @@ def test_explicit_arguments_override_environment(monkeypatch) -> None:
     service = QwenQueryExpansionService(model="qwen3:14b", base_url="http://host:1")
     assert service.model == "qwen3:14b"
     assert service.base_url == "http://host:1"
+
+
+def test_chat_passes_repeat_penalty_only_when_asked() -> None:
+    from pydantic import BaseModel
+
+    class _S(BaseModel):
+        subjects: list[str]
+
+    transport = _Transport(_chat_ok(), _chat_ok())
+    service = QwenQueryExpansionService(transport=transport)
+    asyncio.run(service.chat("s", "u", _S, num_predict=100, repeat_penalty=1.15))
+    asyncio.run(service.chat("s", "u", _S))
+    first, second = (c["json_body"]["options"] for c in transport.calls)
+    assert first == {"temperature": 0.2, "num_predict": 100, "repeat_penalty": 1.15}
+    assert second == {"temperature": 0.2}
