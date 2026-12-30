@@ -526,6 +526,25 @@ def reaction_fallback(part: dict[str, Any]) -> Optional[str]:
     return " ".join(out)
 
 
+def channel_fallback(part: dict[str, Any]) -> Optional[str]:
+    """Channel paragraph written by code from the channel table, for when the model only echoes its rules."""
+
+    rows = [c for c in part.get("채널") or [] if c.get("게시물")]
+    if not rows:
+        return None
+    rows.sort(key=lambda c: -c["게시물"])
+    top = rows[0]
+    lead = f"{top['채널']}이 {top['게시물']}건({top['비중(%)']}%)으로 가장 많음." if top.get("비중(%)") is not None \
+        else f"{top['채널']}이 {top['게시물']}건으로 가장 많음."
+    rest = ", ".join(f"{c['채널']} {c['게시물']}건" for c in rows[1:])
+    talk = [c for c in rows if c.get("댓글")]
+    out = [lead + (f" 이어서 {rest} 순임." if rest else "")]
+    if talk:
+        out.append("댓글은 " + ", ".join(f"{c['채널']} {c['댓글']}건" for c in talk) + "이 수집됨.")
+    out.append("채널마다 수집 방식(검색 API·사이트 검색·가져온 자료)이 달라 비중은 상대 지표로만 해석함.")
+    return " ".join(out)
+
+
 def verify_text(text: str, allowed_numbers: set[str], source_ids: Iterable[str]) -> list[str]:
     problems = []
     foreign = sorted({t for t in _ANY_TAG.findall(text) if not _CITE.fullmatch(t)})
@@ -941,14 +960,15 @@ async def build_report(llm, contexts: list[IssueContext], *, title: str, chart_d
     report.add("table", headers=["채널", "수집 상태", "게시물", "비중", "댓글", "날짜 미상(제외)"], rows=[
         [CHANNEL_KO.get(c["channel"], c["channel"]), STATUS_KO.get(c["status"], c["status"]), str(c["posts"]),
          "-" if c["share"] is None else f"{c['share']}%", str(c["comments"]), str(c["held_undated"])] for c in channels])
+    channel_part = {"채널": [{"채널": CHANNEL_KO.get(c["channel"], c["channel"]), "수집 상태": STATUS_KO.get(c["status"], c["status"]),
+                             "게시물": c["posts"], "비중(%)": c["share"], "댓글": c["comments"], "게시일 미상 제외": c["held_undated"]}
+                            for c in channels],
+                    "이슈": [{"이슈": c.issue["issue"], "논점": [t["topic"] for t in c.topics[:4]],
+                             "시민 반응 주제": [t["name"] for t in themes[c.run_id][0][:4]]} for c in contexts]}
     report.add("p", await writer._section(report, "채널 서술", (
         "채널별 언급량 분포를 두 문단(각 3문장 이내)으로 서술한다. 비중이 큰 채널부터 무엇이 주로 언급됐는지 쓰고, 미수집·접근 불가 채널은 "
         "0건이 아니라 수집 한계임을 밝힌다. 채널별 수집 방식이 달라 상대 지표임을 끝에 덧붙인다."),
-        {"채널": [{"채널": CHANNEL_KO.get(c["channel"], c["channel"]), "수집 상태": STATUS_KO.get(c["status"], c["status"]),
-                  "게시물": c["posts"], "비중(%)": c["share"], "댓글": c["comments"], "게시일 미상 제외": c["held_undated"]}
-                 for c in channels],
-         "이슈": [{"이슈": c.issue["issue"], "논점": [t["topic"] for t in c.topics[:4]],
-                  "시민 반응 주제": [t["name"] for t in themes[c.run_id][0][:4]]} for c in contexts]}, every_source))
+        channel_part, every_source, fallback=channel_fallback(channel_part)))
     if chart_dir:
         _charts(report, chart_dir, contexts, channels, keywords)
     for ctx in contexts:

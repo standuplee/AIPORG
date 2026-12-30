@@ -321,3 +321,15 @@ def test_work_notes_dropped_and_short_summary_reasked() -> None:
     llm, report = Short(), Report("t")
     out = asyncio.run(ReportWriter(llm)._section(report, "핵심 요약", "요약을 쓴다.", {"기관 수": 12, "차수": 2}, ["S1"], min_chars=80))
     assert llm.asked == 2 and out.startswith("정부는") and not report.problems
+
+
+def test_channel_fallback_uses_only_table_numbers() -> None:
+    from app.research.reporting import channel_fallback, numbers_in
+
+    part = {"채널": [{"채널": "유튜브", "게시물": 99, "비중(%)": 12.4, "댓글": 1098},
+                    {"채널": "뉴스·언론", "게시물": 484, "비중(%)": 60.8, "댓글": 0},
+                    {"채널": "웹", "게시물": 0, "비중(%)": 0.0, "댓글": 0}]}
+    text = channel_fallback(part)
+    assert text.startswith("뉴스·언론이 484건(60.8%)으로 가장 많음. 이어서 유튜브 99건 순임.")
+    assert "유튜브 1098건" in text and numbers_in(text) <= numbers_in(str(part))
+    assert channel_fallback({"채널": []}) is None
