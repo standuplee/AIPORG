@@ -532,6 +532,26 @@ def reaction_fallback(part: dict[str, Any]) -> Optional[str]:
     return " ".join(out)
 
 
+ACTION_NOUNS = ("반영", "포함", "통과", "발표", "확정", "추진", "개최", "배치", "선정", "제외", "착수", "완료")
+
+
+def summary_fallback(payload: dict[str, Any]) -> Optional[str]:
+    """Front-page summary written by code from its input (key facts and public themes), for a one-line answer."""
+
+    out = []
+    for issue in payload.get("issues") or []:
+        facts = [f for f in issue.get("key_facts") or [] if f.get("text")][:3]
+        for f in facts:
+            cites = "".join(f"[{s}]" for s in (f.get("source_ids") or [])[:2])
+            text = f["text"].rstrip(". ")
+            end = "." if text.endswith(("함", "임", "됨", "음")) else "됨." if text.endswith(ACTION_NOUNS) else "임."
+            out.append(f"{text}{end} {cites}".strip())
+        themes = [t for t in issue.get("public_themes") or [] if t][:3]
+        if themes:
+            out.append(f"{issue['issue']} 관련 시민 반응은 " + "·".join(f"'{t}'" for t in themes) + " 등이 주로 나타남.")
+    return " ".join(out) or None
+
+
 def channel_fallback(part: dict[str, Any]) -> Optional[str]:
     """Channel paragraph written by code from the channel table, for when the model only echoes its rules."""
 
@@ -666,6 +686,10 @@ class ReportWriter:
                     retry += "\n지시 사항은 본문에 옮겨 쓰지 않고 자료의 내용만 쓴다."
                 draft = await self._ask(retry, payload, SectionDraft, tokens=SECTION_TOKENS)
                 problems = tidy(draft)
+            if fallback and problems and all(p.startswith(("서술이 너무 짧음", "문체")) for p in problems) \
+                    and any(p.startswith("서술이 너무 짧음") for p in problems):  # only short, still, after a re-ask
+                report.notes.append(f"{label}: 모델 서술이 너무 짧아 입력 사실·주제로 대신 작성함")
+                return fallback
             if any(p.startswith("지시문") for p in problems):  # still echoing: keep what is left, or the fallback
                 left = strip_echo(draft.text, system)
                 if len(re.sub(r"\s+", "", left)) >= 40:
@@ -957,7 +981,7 @@ async def build_report(llm, contexts: list[IssueContext], *, title: str, chart_d
     report.add("p", await writer._section(report, "핵심 요약", (
         "보고서 첫 장의 핵심 요약을 한 문단(4~6문장)으로 쓴다. key_facts의 정책 사실 2~3개(출처 id 포함)와 "
         "public_themes의 여론 흐름을 담고, 같은 내용을 되풀이하지 않는다."),
-        summary_payload, every_source, min_chars=MIN_SECTION_CHARS))
+        summary_payload, every_source, min_chars=MIN_SECTION_CHARS, fallback=summary_fallback(summary_payload)))
 
     for n, ctx in enumerate(contexts, 1):
         await writer.issue_sections(report, n, ctx, *themes[ctx.run_id])

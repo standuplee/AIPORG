@@ -333,3 +333,17 @@ def test_channel_fallback_uses_only_table_numbers() -> None:
     assert text.startswith("뉴스·언론이 484건(60.8%)으로 가장 많음. 이어서 유튜브 99건 순임.")
     assert "유튜브 1098건" in text and numbers_in(text) <= numbers_in(str(part))
     assert channel_fallback({"채널": []}) is None
+
+
+def test_summary_fallback_from_key_facts_and_themes() -> None:
+    from app.research.reporting import numbers_in, summary_fallback
+
+    payload = {"issues": [{"issue": "SOC 확충", "public_themes": ["GTX-C 연장 기대", "철도 수요 부족 비판"],
+                           "key_facts": [{"date": "2026-12-16", "text": "보령~대전 고속도로가 제3차 고속도로 건설계획에 반영됨",
+                                          "source_ids": ["S5"]},
+                                         {"date": "2026-12-04", "text": "충청내륙철도가 제5차 국가철도망 구축계획안에 반영",
+                                          "source_ids": ["S3", "S4", "S9"]}]}]}
+    text = summary_fallback(payload)
+    assert text.startswith("보령~대전 고속도로가 제3차 고속도로 건설계획에 반영됨. [S5]")
+    assert "반영됨. [S3][S4]" in text and "'GTX-C 연장 기대'·'철도 수요 부족 비판'" in text
+    assert numbers_in(text) <= numbers_in(str(payload)) and summary_fallback({"issues": []}) is None

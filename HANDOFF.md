@@ -27,6 +27,7 @@ PRD는 사용자 지정 이슈별 반복 조사, Fact와 Evidence의 추적성, 
 - 충남 공공기관 이전(run d72c5a3a) 첫 보고서: 핵심 요약이 "충남 공공기관 이전 관련 보고서" 한 줄, 현황에 작업 메모("F3과 F5를 합쳐서 서술함", "(출처: 입력 자료)"). → `drop_work_notes`(사실·주제 번호 F3/T2, '합쳐서 서술', '중복되므로', '입력 자료' 문장 제거), `_section(min_chars=…)`: 핵심 요약은 공백 뺀 80자 미만이면 한 번 다시 요청(막지는 않고 notes에 남김).
 - 충남 공공기관 이전 보완(2026-12-30): X 글 24·답글 35, 커뮤니티 122(디시 103·펨코 17·클리앙 2, 내장 브라우저 사이트 검색), 유튜브 영상 99·댓글 1,204 → 반응 15 → 446건(reaction_candidates 76분). 보고서에서 채널 서술이 두 번 모두 STYLE을 베껴 실패 → `channel_fallback`(채널 표 수치만으로 코드가 쓰는 문단). 새 이슈 실행 때는 X·커뮤니티·유튜브 보완까지 같이 진행하는 것이 기본.
 - `drop_repeats`를 문장 단위(4자 조각 60% 이상 겹치면 제거)로: 문단 단위 40%는 사업별 문단이 사업명·계획명을 공유해 SOC 핵심 요약이 한 문장만 남았음.
+- 핵심 요약: 현재 프롬프트로 qwen이 두 번 다 한 문장만 씀(캐시에 그대로 저장돼 재생성해도 같음) → 다른 문제 없이 짧기만 하면 `summary_fallback`(입력 key_facts 3개+public_themes 3개로 코드가 쓰는 요약, 새 사실·숫자 없음)으로 대체하고 notes에 남김.
 - 검수 화면 작업 실행기 `_running`: 끝난 자식 프로세스가 좀비로 남아 '실행 중'으로 보이던 문제 → `waitpid(WNOHANG)`로 회수 후 판정.
 - 테스트 `test_research_reporting.py::test_prompt_echo_is_caught_and_asked_again_and_filler_dropped`, `test_qwen_query_expansion.py::test_chat_passes_repeat_penalty_only_when_asked`.
 
