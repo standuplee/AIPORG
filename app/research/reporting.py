@@ -483,19 +483,25 @@ def strip_echo(text: str, system: str) -> str:
     return "\n\n".join(paras)
 
 
-def drop_repeats(text: str, share: float = 0.4, n: int = 4) -> str:
-    """Drop paragraphs that mostly repeat an earlier one (the model loops: same paragraph, small changes)."""
+def drop_repeats(text: str, share: float = 0.6, n: int = 4) -> str:
+    """Drop sentences that mostly repeat an earlier one (the model loops: same sentence, small changes); a paragraph
+    left empty goes too. Sentence level, because paragraphs on different projects share project names."""
 
     seen: list[set[str]] = []
-    kept = []
+    paras = []
     for para in re.split(r"\n\s*\n", text.strip()):
-        body = re.sub(r"\s+|\[[^\]]*\]", "", para)
-        grams = {body[i:i + n] for i in range(len(body) - n + 1)}
-        if grams and any(len(grams & g) / len(grams) >= share for g in seen):
-            continue
-        seen.append(grams)
-        kept.append(para.strip())
-    return "\n\n".join(kept)
+        kept = []
+        for sent in re.split(r"(?<=[.!?。])\s+", para.strip()):
+            body = re.sub(r"\s+|\[[^\]]*\]", "", sent)
+            grams = {body[k:k + n] for k in range(len(body) - n + 1)}
+            if grams and any(len(grams & g) / len(grams) >= share for g in seen):
+                continue
+            if grams:
+                seen.append(grams)
+            kept.append(sent)
+        if kept:
+            paras.append(" ".join(kept))
+    return "\n\n".join(paras)
 
 
 FILLER = re.compile(r"^\s*(이상(임|입니다|함)|끝|보고를\s*마침)\.?\s*$")
